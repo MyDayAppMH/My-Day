@@ -1,6 +1,6 @@
 
 'use strict';
-const BUILD = '2026-11-26.allday-plan.1';
+const BUILD = '2026-12-08.garmin.1';
 const STORE_KEY = 'myday.v1';
 const MEETINGS_DB_URL = 'https://www.notion.so/6311b06337a4468bb661111f32c063b2';
 const TASKS_DB_URL = 'https://www.notion.so/2e2e528fadf88195bcedf39c537ae294';
@@ -183,8 +183,110 @@ async function loadSportsWeek(){
   save();
  }catch(e){sportsError=e.message}finally{sportsBusy=false;if(view==='sports')render()}
 }
+/* ---------- Garmin Connect: completed activities (read only) ---------- */
+// MyDay never edits existing calendar entries for Garmin. It matches each Garmin activity to an entry that is already
+// there and shows the numbers on it. Only an unmatched recent run gets a new completed entry (one per Garmin activity).
+S.garmin=Object.assign({at:0,acts:[],error:'',made:{},tried:{}},S.garmin||{});
+let garminBusy=false;
+const GARMIN_RE={Run:/\b(run|running|carrera|correr)\b/i,Golf:/\bgolf\b/i,Racket:/\b(tennis|tenis|padel|pádel|PTG)\b/i};
+const GARMIN_BOOK={Run:null,Golf:/green\s*fee/i,Racket:/reserva\s+tenis/i};
+const GARMIN_SKIP=/^(book|booking|reserve|reserva|deadline|remember|reminder)\b|^Class · /i;
+const GARMIN_MARK=id=>'[myday-activity:garmin-'+id+']';
+function garminLine(a){
+ const m=Math.round(a.durationS/60),t=m>=60?`${Math.floor(m/60)}h ${String(m%60).padStart(2,'0')}m`:`${m} min`;
+ return [t,a.kind==='Run'&&a.distanceM?`${(a.distanceM/1000).toFixed(2)} km`:'',a.calories?`${a.calories} kcal`:'',a.avgHR?`HR ${a.avgHR} avg${a.maxHR?' / '+a.maxHR+' max':''}`:''].filter(Boolean).join(' · ');
+}
+// The same entry on two calendars (e.g. padel in your calendar and the shared one) shows once; the shared copy wins. Nothing is deleted.
+function dedupeEvents(events){
+ const seen=new Map(),out=[],shared=e=>/anaymatti/i.test(e.calendar||'');
+ for(const e of events||[]){
+  if(e.allDay||!e.start||!e.end){out.push(e);continue}
+  const k=String(e.title||'').trim().toLowerCase().replace(/\s+/g,' ')+'|'+Date.parse(e.start)+'|'+Date.parse(e.end);
+  if(seen.has(k)){const i=seen.get(k);if(out[i].calendar!==e.calendar&&shared(e)&&!shared(out[i]))out[i]=e;if(out[i].calendar!==e.calendar||out[i]===e)continue}
+  seen.set(k,out.length);out.push(e);
+ }
+ return out;
+}
+function garminPool(extra){
+ const all=[],seen=new Set();
+ for(const c of [...(extra?[{events:extra}]:[]),...Object.values(S.sports.weeks||{}),...Object.values(S.cache||{}),...Object.values(S.sharedCalendar||{}),{events:Object.values(S.garmin.made||{})}])
+  for(const e of c.events||[]){const k=evKey(e);if(!seen.has(k)){seen.add(k);all.push(e)}}
+ return dedupeEvents(all);
+}
+function garminMatch(acts,pool){
+ const ev=(pool||garminPool()).filter(e=>!e.allDay&&e.status!=='cancelled'&&e.response!=='declined'&&e.start&&e.end);
+ const byAct={},byEvent={},used=new Set();
+ const take=(a,e,own)=>{byAct[a.id]={e,own:!!own};byEvent[evKey(e)]=a;used.add(evKey(e))};
+ for(const a of acts){const m=ev.find(e=>(e.description||'').includes(GARMIN_MARK(a.id)));if(m)take(a,m,true)}
+ for(const a of [...acts].sort((x,y)=>x.start.localeCompare(y.start))){
+  if(byAct[a.id])continue;
+  const re=GARMIN_RE[a.kind],bre=GARMIN_BOOK[a.kind],s=Date.parse(a.start);
+  const same=ev.filter(e=>!used.has(evKey(e))&&sportsDay(e.start)===a.date&&!GARMIN_SKIP.test(String(e.title||'').trim())&&!/\[myday-activity:garmin-/.test(e.description||''));
+  const real=same.filter(e=>re.test(e.title)&&!(bre&&bre.test(e.title))),book=bre?same.filter(e=>bre.test(e.title)):[];
+  const near=list=>list.filter(e=>s>=Date.parse(e.start)-90*6e4&&s<=Date.parse(e.end)+60*6e4).sort((x,y)=>Math.abs(Date.parse(x.start)-s)-Math.abs(Date.parse(y.start)-s))[0];
+  const m=near(real)||(real.length===1?real[0]:null)||near(book);
+  if(m)take(a,m,false);
+ }
+ return{byAct,byEvent};
+}
+let garminMemo=null;
+function garminMatches(){
+ const key=S.garmin.at+'|'+S.garmin.acts.length+'|'+Object.keys(S.garmin.made).length+'|'+Object.keys(S.sports.weeks).map(w=>w+':'+(S.sports.weeks[w].at||0)).join(',')+'|'+Object.keys(S.cache).length+'|'+Object.values(S.cache).reduce((n,c)=>n+(c.at||0),0);
+ if(garminMemo?.key===key)return garminMemo.v;
+ const v=S.garmin.acts.length?garminMatch(S.garmin.acts,garminPool()):{byAct:{},byEvent:{}};
+ garminMemo={key,v};return v;
+}
+const garminForEvent=e=>garminMatches().byEvent[evKey(e)]||null;
+function garminStatusHtml(){
+ if(!connected())return '';
+ if(S.garmin.error)return `<p class="muted swmeta">Garmin: ${esc(S.garmin.error)}${S.garmin.at?' Showing numbers from '+esc(new Date(S.garmin.at).toLocaleString())+'.':''}</p>`;
+ return S.garmin.at?`<p class="muted swmeta">Garmin checked ${esc(new Date(S.garmin.at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'}))}. Runs not in the calendar are added at their real time.</p>`:'';
+}
+function garminUnmatched(date){
+ const m=garminMatches();
+ return S.garmin.acts.filter(a=>a.date===date&&!m.byAct[a.id]&&!S.garmin.tried[a.id]?.startsWith?.('canceled'));
+}
+async function garminSync(force){
+ if(!connected()||garminBusy)return;
+ if(!force&&Date.now()-S.garmin.at<5*60e3)return;
+ garminBusy=true;
+ try{
+  const to=today(),from=addDays(to,-13);
+  const r=await api(`/api/garmin/activities?from=${from}&to=${to}`);
+  if(!Array.isArray(r.activities))throw Error('Garmin reply was incomplete.');
+  S.garmin={...S.garmin,at:Date.now(),acts:r.activities,error:''};
+  for(const k of Object.keys(S.garmin.made))if(k<addDays(to,-20)||false)delete S.garmin.made[k];
+  // Decide about new entries only from a fresh, complete calendar read, so a manual entry can never be missed.
+  let fresh=[],ok=true;
+  for(const [a,b] of [[from,addDays(from,7)],[addDays(from,7),addDays(to,1)]]){
+   const d=await api(`/api/calendar?from=${encodeURIComponent(parseYmd(a).toISOString())}&to=${encodeURIComponent(parseYmd(b).toISOString())}`);
+   if(!Array.isArray(d.events)||d.errors?.length||d.events.length>=100){ok=false;break}
+   fresh.push(...d.events);
+  }
+  if(ok){
+   const pool=garminPool(fresh),m=garminMatch(S.garmin.acts,pool);
+   const recent=addDays(to,-2);
+   for(const a of S.garmin.acts){
+    if(m.byAct[a.id]||a.kind!=='Run'||a.date<recent||S.garmin.tried[a.id]||a.durationS<300||(a.distanceM||0)<500||Date.parse(a.end)>Date.now())continue;
+    try{
+     const res=await post('/api/garmin/add',{activityId:a.id});
+     if(res.canceled)S.garmin.tried[a.id]='canceled';
+     else if(res.event){S.garmin.made[evKey(res.event)]=res.event;S.garmin.tried[a.id]='added'}
+    }catch(e){S.garmin.error='A run could not be added to the calendar: '+e.message}
+   }
+  }
+ }catch(e){S.garmin.error=e.message}
+ finally{garminBusy=false;save();if(['sports','today'].includes(view))render()}
+}
+async function garminAddUnmatched(id){
+ const a=S.garmin.acts.find(x=>x.id===id);if(!a)return;
+ let title=a.kind==='Racket'?(confirm('Add as Padel? OK = Padel, Cancel = Tennis')?'Padel':'Tennis'):a.kind;
+ try{const res=await post('/api/garmin/add',{activityId:id,title});if(res.event){S.garmin.made[evKey(res.event)]=res.event;S.garmin.tried[id]='added'}else if(res.canceled){S.garmin.tried[id]='canceled'}S.garmin.error=''}
+ catch(e){S.garmin.error=e.message}
+ save();render();loadSportsWeek();
+}
 function sportsRows(){
- const week=sportsWeek(),events=week?.events||[],rows=[],used=new Set();
+ const week=sportsWeek(),events=dedupeEvents(week?.events||[]),rows=[],used=new Set(),GM=garminMatches();
  for(const p of Object.values(S.sports.plans)){
   if(p.deleted)continue;
   const found=events.find(e=>(p.existingEvent?(e.id===p.event?.id):(e.description||'').includes(sportsMarker(p.id))));
@@ -192,16 +294,17 @@ function sportsRows(){
   if(date<sportsDate||date>=addDays(sportsDate,7))continue;
   if(found)used.add(found.id||evKey(found));
   const ad=!!(found&&found.allDay); // an all-day calendar entry (e.g. a reminder) never proves a completed workout
-  rows.push({date,title:p.title,kind:p.kind,status:p.kind==='Class'?(p.attended?'Done':p.uncertain?'Check calendar':found||p.calendarPlaced?'Planned · in calendar':'Planned'):ad?'Planned · in calendar':found||p.confirmed?(p.existingEvent&&['Tennis','Padel'].includes(p.kind)&&!/\b(Resultado|Result|Score):\s*\S/i.test(found?.description||'')?'Done · result pending':'Done'):p.uncertain?'Check calendar':p.canceled?'Canceled / plan kept':'Planned',p,event:found||p.event,time:found?(found.allDay?'All day':timeStr(found.start)):p.confirmed&&p.event?.start?timeStr(p.event.start):p.time||''});
+  rows.push({date,garmin:found?GM.byEvent[evKey(found)]:null,title:p.title,kind:p.kind,status:p.kind==='Class'?(p.attended?'Done':p.uncertain?'Check calendar':found||p.calendarPlaced?'Planned · in calendar':'Planned'):ad?'Planned · in calendar':found||p.confirmed?(p.existingEvent&&['Tennis','Padel'].includes(p.kind)&&!/\b(Resultado|Result|Score):\s*\S/i.test(found?.description||'')?'Done · result pending':'Done'):p.uncertain?'Check calendar':p.canceled?'Canceled / plan kept':'Planned',p,event:found||p.event,time:found?(found.allDay?'All day':timeStr(found.start)):p.confirmed&&p.event?.start?timeStr(p.event.start):p.time||''});
  }
  for(const e of events){
   if(e.status==='cancelled'||e.response==='declined'||used.has(e.id||evKey(e)))continue;
-  const kind=sportOf(e);if(!kind)continue;
+  const gm0=GM.byEvent[evKey(e)];const kind=sportOf(e)||(gm0?{Run:'Run',Golf:'Golf',Racket:/padel|pádel|PTG/i.test(e.title)?'Padel':'Tennis'}[gm0.kind]:'');if(!kind)continue;
   // User rule: gym/run entries confirm done on add. Match time alone never proves played.
-  const result=!e.allDay&&kind!=='Class'&&(['Gym','Run','Walk'].includes(kind)||/\b(Resultado|Result|Score):\s*\S/i.test(e.description||'')||/\[(?:sports-source:gym\||myday-activity:)[^\]]+\]/.test(e.description||''));
+  const gm=GM.byEvent[evKey(e)];const result=!e.allDay&&kind!=='Class'&&(!!gm||['Gym','Run','Walk'].includes(kind)||/\b(Resultado|Result|Score):\s*\S/i.test(e.description||'')||/\[(?:sports-source:gym\||myday-activity:)[^\]]+\]/.test(e.description||''));
   const date=sportsDay(e.start);if(date<sportsDate||date>=addDays(sportsDate,7))continue;
-  rows.push({date,title:e.title,kind,status:result?'Done':date<today()?'Confirm played':'Scheduled',event:e,time:e.allDay?'All day':timeStr(e.start)});
+  rows.push({date,garmin:gm,title:e.title,kind,status:result?'Done':date<today()?'Confirm played':'Scheduled',event:e,time:e.allDay?'All day':timeStr(e.start)});
  }
+ for(const a of S.garmin.acts){if(a.date<sportsDate||a.date>=addDays(sportsDate,7)||GM.byAct[a.id]||S.garmin.tried[a.id]==='canceled'||S.garmin.tried[a.id]==='added')continue;rows.push({date:a.date,garmin:a,garminAct:a,title:a.kind==='Racket'?'Tennis or padel (Garmin)':a.kind+' (Garmin)',kind:a.kind==='Racket'?'Tennis':a.kind,status:'Not in calendar',event:null,time:timeStr(a.start)})}
  return rows.sort((a,b)=>a.date.localeCompare(b.date)||a.time.localeCompare(b.time));
 }
 
@@ -216,10 +319,10 @@ function sportsSyncReview(){
  const current=sportsDate,items=new Map(),wanted={};
  const put=(key,v,at)=>{if(!items.has(key)||items.get(key).at<at)items.set(key,{...v,at})};
  for(const [date,c] of Object.entries(S.cache||{}))for(const e of c.events||[]){const kind=sportOf(e);if(!kind)continue;
-  const done=!e.allDay&&e.status!=='cancelled'&&e.response!=='declined'&&kind!=='Class'&&(['Gym','Run','Walk'].includes(kind)||/\b(Resultado|Result|Score):\s*\S/i.test(e.description||'')||/\[(?:sports-source:gym\||myday-activity:)[^\]]+\]/.test(e.description||''));
+  const done=!e.allDay&&e.status!=='cancelled'&&e.response!=='declined'&&kind!=='Class'&&(!!garminForEvent(e)||['Gym','Run','Walk'].includes(kind)||/\b(Resultado|Result|Score):\s*\S/i.test(e.description||'')||/\[(?:sports-source:gym\||myday-activity:)[^\]]+\]/.test(e.description||''));
   put('event:'+(e.id||evKey(e)),{date:sportsDay(e.start),kind,title:e.title,done},c.at||0);
  }
- for(const [week,c] of Object.entries(S.sports.weeks||{})){for(const [key,v] of items)if(key.startsWith('event:')&&v.date>=week&&v.date<addDays(week,7)&&v.at<(c.at||0)&&!(c.events||[]).some(e=>'event:'+(e.id||evKey(e))===key))put(key,{...v,done:false},c.at||0);for(const e of c.events||[])if(e.status==='cancelled'||e.response==='declined')put('event:'+(e.id||evKey(e)),{date:sportsDay(e.start),kind:sportOf(e),title:e.title,done:false},c.at||0);sportsDate=week;for(const r of sportsRows())put(r.p?'plan:'+r.p.id:'event:'+(r.event.id||evKey(r.event)),{date:r.date,kind:r.kind,title:r.title,done:r.status.startsWith('Done')},c.at||0)}sportsDate=current;
+ for(const [week,c] of Object.entries(S.sports.weeks||{})){for(const [key,v] of items)if(key.startsWith('event:')&&v.date>=week&&v.date<addDays(week,7)&&v.at<(c.at||0)&&!(c.events||[]).some(e=>'event:'+(e.id||evKey(e))===key))put(key,{...v,done:false},c.at||0);for(const e of c.events||[])if(e.status==='cancelled'||e.response==='declined')put('event:'+(e.id||evKey(e)),{date:sportsDay(e.start),kind:sportOf(e),title:e.title,done:false},c.at||0);sportsDate=week;for(const r of sportsRows()){if(r.garminAct)continue;put(r.p?'plan:'+r.p.id:'event:'+(r.event.id||evKey(r.event)),{date:r.date,kind:r.kind,title:r.title,done:r.status.startsWith('Done')},c.at||0)}}sportsDate=current;
  // Plans are authoritative even before a week has loaded, and suppress old event copies.
  // A plan linked to an all-day calendar entry (e.g. a daily reminder) never counts as done.
  const planEvents=[];for(const c of Object.values(S.cache||{}))planEvents.push(...(c.events||[]));for(const c of Object.values(S.sports.weeks||{}))planEvents.push(...(c.events||[]));
@@ -252,8 +355,8 @@ function sportsHtml(){
  <div class="swsummary"><span><b>${done}</b> done &nbsp;·&nbsp; <b>${plans}</b> planned / to confirm</span><button class="btn" data-sw="today">This week</button></div>
  <div class="swadd"><button class="btn day" data-sw="new">+ Plan / activity</button><button class="btn" data-sw="new-class">+ Class</button></div>
  ${sportsError?`<div class="errbox">${esc(sportsError)} ${!connected()?'<button class="btn" data-act="goto-settings">Settings</button>':''}</div>`:''}
- <p class="muted swchecked">${week?'Calendar checked '+new Date(week.at).toLocaleString():'Calendar not loaded for this week.'} ${week&&Date.now()-week.at>3600000?'Saved copy, refresh to check changes.':''}</p>
- ${Array.from({length:7},(_,i)=>addDays(sportsDate,i)).map(date=>{const list=rows.filter(r=>r.date===date);return `<section class="card swday ${date===today()?'swtoday':''} ${list.length?'':'swempty'}"><h3>${esc(dayLabel(date))}</h3>${list.map(r=>`<div class="swactivity"><div class="swline"><b>${esc(r.title)}</b><span class="swstate ${r.status.startsWith('Done')?'swdone':''}">${esc(r.status)}</span></div><div class="muted swmeta">${esc(r.kind)}${r.time?' · '+esc(r.time):''}${r.p?.target?' · '+esc(r.p.target):''}${r.p?.series?' · '+esc(r.p.series):''}</div><div class="row swbuttons">${r.p?`<button class="btn" data-sw="edit" data-id="${esc(r.p.id)}">${r.p.kind==='Class'?'Class details / attendance':r.p.confirmed?'Details':'Edit / add to calendar'}</button>${r.p.kind==='Gym'&&!r.p.existingEvent?`<a class="btn" href="${GYM_URL+'?mydayActivity='+encodeURIComponent(r.p.id)}" target="_blank" rel="noopener">Open Gym</a>`:''}`:`<button class="btn" data-sw="confirm-event" data-id="${esc(r.event.id||evKey(r.event))}">${r.status.startsWith('Done')?'Result / details':r.status==='Confirm played'?(r.kind==='Tennis'||r.kind==='Padel'?'Played / result pending':'Confirm completed'):'Details'}</button>`}${r.event?.link?`<a class="btn" href="${esc(r.event.link)}" target="_blank" rel="noopener">Calendar</a>`:''}</div></div>`).join('')||'<span class="muted swmeta">Nothing planned</span>'}</section>`}).join('')}
+ <p class="muted swchecked">${week?'Calendar checked '+new Date(week.at).toLocaleString():'Calendar not loaded for this week.'} ${week&&Date.now()-week.at>3600000?'Saved copy, refresh to check changes.':''}</p>${garminStatusHtml()}
+ ${Array.from({length:7},(_,i)=>addDays(sportsDate,i)).map(date=>{const list=rows.filter(r=>r.date===date);return `<section class="card swday ${date===today()?'swtoday':''} ${list.length?'':'swempty'}"><h3>${esc(dayLabel(date))}</h3>${list.map(r=>`<div class="swactivity"><div class="swline"><b>${esc(r.title)}</b><span class="swstate ${r.status.startsWith('Done')?'swdone':''}">${esc(r.status)}</span></div><div class="muted swmeta">${esc(r.kind)}${r.time?' · '+esc(r.time):''}${r.p?.target?' · '+esc(r.p.target):''}${r.p?.series?' · '+esc(r.p.series):''}</div>${r.garmin?`<div class="muted swmeta">⌚ ${esc(garminLine(r.garmin))}</div>`:''}<div class="row swbuttons">${r.p?`<button class="btn" data-sw="edit" data-id="${esc(r.p.id)}">${r.p.kind==='Class'?'Class details / attendance':r.p.confirmed?'Details':'Edit / add to calendar'}</button>${r.p.kind==='Gym'&&!r.p.existingEvent?`<a class="btn" href="${GYM_URL+'?mydayActivity='+encodeURIComponent(r.p.id)}" target="_blank" rel="noopener">Open Gym</a>`:''}`:r.garminAct?`<button class="btn" data-sw="garmin-add" data-id="${esc(r.garminAct.id)}">Add to calendar</button>`:`<button class="btn" data-sw="confirm-event" data-id="${esc(r.event.id||evKey(r.event))}">${r.status.startsWith('Done')?'Result / details':r.status==='Confirm played'?(r.kind==='Tennis'||r.kind==='Padel'?'Played / result pending':'Confirm completed'):'Details'}</button>`}${r.event?.link?`<a class="btn" href="${esc(r.event.link)}" target="_blank" rel="noopener">Calendar</a>`:''}</div></div>`).join('')||'<span class="muted swmeta">Nothing planned</span>'}</section>`}).join('')}
  <div class="swtools"><div class="card"><h3>Metropolitan Abascal classes</h3><a class="btn" href="https://clubmetropolitan.com/club/madrid/abascal/" target="_blank" rel="noopener">Open live timetable</a><p class="muted swmeta">Opens Metropolitan's website separately. No automatic import or booking. Tell your assistant the sessions you want, or use + Class to enter a plan. Putting a class in Calendar keeps it planned until you confirm attendance.</p></div><details class="swsetup" style="border:1px solid var(--line);border-radius:14px;margin:12px 0;padding:0 12px"><summary style="padding:14px 4px;font-weight:600;cursor:pointer">Setup &amp; help</summary><p id="sportsGymHandoff" class="muted swmeta">${esc(sessionStorage.getItem('myday.gym.handoff')||'')}</p><div class="row"><button class="btn" data-sw="connect-gym">Connect Gym calendar</button><button class="btn" data-sw="connect-golf">Connect Golf calendar</button><button class="btn" data-sw="import">Import training plan (CSV)</button></div><p class="muted swmeta">Gym and run plans stay here until you add them to your calendar. Adding confirms done, even before starting; cancel the calendar entry if you do not do it, then refresh here. Missing or moved entries are flagged for checking. Scheduled matches stay separate until a result or your played confirmation. Connect Gym once on this device for future saved workouts. Connect Golf once for future saved rounds. Past rounds are not backfilled; date/time mismatches and possible duplicate entries wait for your review. No pain tracking or extra scores.</p></details></div></div>`;
 }
 function sportsPlanForm(id){
@@ -384,7 +487,7 @@ window.addEventListener('pageshow',()=>{sportsGymSent=false});
 document.addEventListener('click',e=>{const b=e.target.closest('[data-sw]');if(!b)return;const a=b.dataset.sw;
  if(a==='prev'||a==='next'){sportsDate=addDays(sportsDate,a==='prev'?-7:7);render();loadSportsWeek()}
  else if(a==='today'){sportsDate=weekStart(today());render();loadSportsWeek()}
- else if(a==='connect-golf')sportsConnectGolf();else if(a==='connect-gym')sportsConnectGym();else if(a==='refresh')loadSportsWeek();else if(a==='new')sportsPlanForm();else if(a==='new-class')sportsClassForm();else if(a==='edit')sportsPlanForm(b.dataset.id);else if(a==='confirm-event')sportsEventForm(b.dataset.id);else if(a==='import')sportsImport();
+ else if(a==='connect-golf')sportsConnectGolf();else if(a==='connect-gym')sportsConnectGym();else if(a==='refresh'){loadSportsWeek();garminSync(true)}else if(a==='garmin-add')garminAddUnmatched(b.dataset.id);else if(a==='new')sportsPlanForm();else if(a==='new-class')sportsClassForm();else if(a==='edit')sportsPlanForm(b.dataset.id);else if(a==='confirm-event')sportsEventForm(b.dataset.id);else if(a==='import')sportsImport();
 });
 
 /* ---------- Worker access ---------- */
@@ -428,7 +531,7 @@ async function loadDay(date) {
   else S.status.health = { at, ok: false, message: health.reason.message };
   for (const d of Object.keys(S.cache).sort().slice(0, -21)) delete S.cache[d]; // keep the 21 most recent days
   await sharedLoad;
-  loading = false; save(); render();
+  loading = false; save(); render(); garminSync(false);
 }
 function mergeHealth(out) { for (const [d, v] of Object.entries(out.days || {})) S.health[d] = Object.assign(S.health[d] || {}, v); S.healthAt = Date.now(); }
 async function syncHealth(days) {
@@ -1376,6 +1479,7 @@ function openEvent(key) {
     ${e.organizer ? `<span class="lbl2">Organiser</span><div>${esc(e.organizer)}</div>` : ''}
     ${people.length ? `<span class="lbl2">Who (${e.attendeeCount})</span>${people.map(a => `<div class="people"><span class="r">${RESP[a.response] || '·'}</span>${esc(a.name)}${a.organizer ? ' · organiser' : ''}${a.optional ? ' · optional' : ''}</div>`).join('')}${e.attendeeCount > e.attendees.length ? `<div class="muted" style="font-size:12px">and ${e.attendeeCount - e.attendees.length} more</div>` : ''}<div class="muted" style="font-size:12px">✓ yes · ? maybe · ✗ no · · no reply</div>` : ''}
     ${e.description ? `<span class="lbl2">Description</span><div class="desc">${linkify(e.description)}</div>` : ''}
+    ${garminForEvent(e)?`<span class="lbl2">Garmin</span><div>⌚ ${esc(garminLine(garminForEvent(e)))}</div>`:''}
     <div id="crm"></div><div id="mails"></div>
     <span class="lbl2">Your prep notes (kept on this phone)</span>
     <textarea class="field" style="margin-top:0" id="prep" placeholder="What do you want out of this? Questions to ask, numbers to have ready.">${esc(S.prep[key] || '')}</textarea>
@@ -2188,7 +2292,7 @@ function mergeSharedCalendar(date) {
   const sh=shared||{events:[],calendars:[],calendarList:[],errors:[]};
   const sharedIds=new Set((sh.events||[]).map(e=>`${e.uid}|${e.start}`));
   // Prefer the separately read shared event if also present through the personal account.
-  return { ...p, events:[...(p.events||[]).filter(e=>!sharedIds.has(`${e.uid}|${e.start}`)),...(sh.events||[])].sort((a,b)=>Date.parse(a.start)-Date.parse(b.start)), calendars:[...new Set([...(p.calendars||[]),...(sh.calendars||[])])],calendarList:[...(p.calendarList||[]),...(sh.calendarList||[])],errors:[...(p.errors||[]),...(sh.errors||[])] };
+  return { ...p, events:dedupeEvents([...(p.events||[]).filter(e=>!sharedIds.has(`${e.uid}|${e.start}`)),...(sh.events||[])].sort((a,b)=>Date.parse(a.start)-Date.parse(b.start))), calendars:[...new Set([...(p.calendars||[]),...(sh.calendars||[])])],calendarList:[...(p.calendarList||[]),...(sh.calendarList||[])],errors:[...(p.errors||[]),...(sh.errors||[])] };
 }
 function sharedCalendarWarning() {
   if (!S.sharedConnection?.connected && !S.sharedCalendar?.[viewDate]) return '';
