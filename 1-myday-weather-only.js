@@ -1,6 +1,6 @@
 
 'use strict';
-const BUILD = '2026-12-08.garmin.1';
+const BUILD = '2026-12-14.typing.1';
 const STORE_KEY = 'myday.v1';
 const MEETINGS_DB_URL = 'https://www.notion.so/6311b06337a4468bb661111f32c063b2';
 const TASKS_DB_URL = 'https://www.notion.so/2e2e528fadf88195bcedf39c537ae294';
@@ -130,7 +130,7 @@ let sbMsg = null, sbList = null;
 async function sbRefresh(quiet) {
   if (!SharedBackup.configured()) { sbList = null; return; }
   try { sbList = await SharedBackup.list(); if (!quiet) sbMsg = { ok: true, text: 'Connected.' }; } catch (e) { sbList = null; sbMsg = { ok: false, text: e.message }; }
-  if (view === 'settings') render();
+  if (view === 'settings') renderAfterRefresh();
 }
 let histDays = 30, mailFilter = 'all', loading = false, didScroll = false;
 
@@ -276,7 +276,7 @@ async function garminSync(force){
    }
   }
  }catch(e){S.garmin.error=e.message}
- finally{garminBusy=false;save();if(['sports','today'].includes(view))render()}
+ finally{garminBusy=false;save();if(['sports','today'].includes(view))renderAfterRefresh()}
 }
 async function garminAddUnmatched(id){
  const a=S.garmin.acts.find(x=>x.id===id);if(!a)return;
@@ -509,7 +509,7 @@ const post = (path, b) => api(path, { method: 'POST', body: JSON.stringify(b) })
 // Load everything for one day. Each part can fail on its own; whatever worked is kept and the rest keeps its saved copy.
 async function loadDay(date) {
   if (!connected()) return;
-  loading = true; if (view === 'today' || view === 'review') render();
+  loading = true; if (view === 'today' || view === 'review') renderAfterRefresh();
   const sharedLoad = loadSharedSources(date);
   const from = parseYmd(date).toISOString(), to = parseYmd(addDays(date, 1)).toISOString();
   const [cal, tasks, health] = await Promise.allSettled([
@@ -531,20 +531,20 @@ async function loadDay(date) {
   else S.status.health = { at, ok: false, message: health.reason.message };
   for (const d of Object.keys(S.cache).sort().slice(0, -21)) delete S.cache[d]; // keep the 21 most recent days
   await sharedLoad;
-  loading = false; save(); render(); garminSync(false);
+  loading = false; save(); renderAfterRefresh(); garminSync(false);
 }
 function mergeHealth(out) { for (const [d, v] of Object.entries(out.days || {})) S.health[d] = Object.assign(S.health[d] || {}, v); S.healthAt = Date.now(); }
 async function syncHealth(days) {
   if (!connected()) return;
   try { const to = today(); mergeHealth(await api(`/api/days?from=${addDays(to, -(days - 1))}&to=${to}`)); S.status.health = { at: Date.now(), ok: true, message: '' }; }
   catch (e) { S.status.health = { at: Date.now(), ok: false, message: e.message }; }
-  save(); render();
+  save(); renderAfterRefresh();
 }
 async function loadInbox(force) {
   if (!connected() || (!force && view !== 'inbox')) return; // there is no Inbox tab any more: do not fetch mail nobody can see
   try { const r = await api('/api/mail/inbox'); S.inbox = { at: Date.now(), account: r.account, unread: r.unread, messages: r.messages }; S.status.mail = { at: Date.now(), ok: true, message: '' }; }
   catch (e) { S.status.mail = { at: Date.now(), ok: false, message: e.message }; }
-  save(); render();
+  save(); renderAfterRefresh();
 }
 
 /* ---------- day shape ---------- */
@@ -584,7 +584,26 @@ const LAYOUT_STYLES = `<style>
 .lockbox{text-align:center;padding:30px 18px}.lockbox .big{font-size:38px}
 </style>`;
 let wakeOpen = false, suppOpen = false, trayAll = false, dayCheckOpen = false, reviewDetailsOpen = false;
+let refreshRenderPending = false;
+function renderAfterRefresh() {
+  // A background redraw would remove the live field and dismiss the phone keyboard.
+  const active = document.activeElement;
+  const unsavedSettings = view === 'settings' && Object.entries({
+    baseUrl: S.settings.baseUrl, appKey: S.settings.appKey, alarmHook: S.settings.alarmWebhook || '',
+    alarmT0: alarmTimes()[0], alarmT1: alarmTimes()[1], alarmT2: alarmTimes()[2],
+    sbUrl: SharedBackup.url(), sbTok: SharedBackup.token(), sbHold: !!S.settings.backupHoldings
+  }).some(([id, saved]) => {
+    const field = $(id);
+    return field && (field.type === 'checkbox' ? field.checked !== saved : field.value.trim() !== saved);
+  });
+  if (unsavedSettings || active?.matches('#gNew, #gEditField, #rdchkNote, #did, #win, #app .set input:not([type=file]), #app .set select')) {
+    refreshRenderPending = true;
+    return;
+  }
+  render();
+}
 function render() {
+  refreshRenderPending = false;
   sportsSyncReview();
   const active = { history: 'more', settings: 'more', portfolio: 'more' }[view] || view, unread = S.inbox ? S.inbox.unread : 0;
   $('nav').innerHTML = NAV.map(([k, l, ic]) => `<button data-v="${k}" class="${active === k ? 'on' : ''}"><i>${ic}</i>${l}${k === 'inbox' && unread ? `<span class="nb">${unread > 99 ? '99+' : unread}</span>` : ''}</button>`).join('');
@@ -670,7 +689,7 @@ async function loadMonth(ym) {
   const days = mmGrid(ym), from = parseYmd(days[0]).toISOString(), to = parseYmd(addDays(days[days.length - 1], 1)).toISOString();
   try { const r = await api(`/api/calendar?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`); mmCache[ym] = { at: Date.now(), events: r.events || [] }; }
   catch { mmCache[ym] = { at: Date.now() - 5 * 6e4, events: [] }; mmPending[ym] = 0; return; } // try again in 5 minutes, without redrawing
-  mmPending[ym] = 0; if (view === 'today') render();
+  mmPending[ym] = 0; if (view === 'today') renderAfterRefresh();
 }
 function miniMonthHtml(date) {
   const ym = mmSel && mmSel.forDate === date ? mmSel.m : date.slice(0, 7), days = mmGrid(ym), t = today();
@@ -847,7 +866,7 @@ function readinessCheckHtml(d, r, entry) {
     <div class="rdchk-btns" style="margin-top:8px">${Object.entries(RDCHK).map(([k, l]) => `<button class="ckbtn${done && c.v === k ? ' sel' : ''}" data-rdchk="${k}">${l}</button>`).join('')}</div></div>`;
 }
 /* ----- gratitude journal: thankful lines saved in the day entry itself, so the daily backup and restore already cover them ----- */
-let gEdit = null, gDraft = ''; // gEdit: line being edited; gDraft keeps an unsaved new line while the screen redraws
+let gEdit = null, gEditDraft = '', gDraft = ''; // gEdit: line being edited; gDraft keeps an unsaved new line while the screen redraws
 const gList = d => (S.reviews[d] && Array.isArray(S.reviews[d].grateful) ? S.reviews[d].grateful : []);
 function gSet(d, list) {
   const r = { ...(S.reviews[d] || {}), grateful: list, updatedAt: Date.now() };
@@ -872,7 +891,7 @@ function gMissed() {
 const gTime = at => new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 function gRows(d) {
   return gList(d).map(e => gEdit === e.id
-    ? `<div style="margin:0 2px 8px"><input class="field" style="margin:0;width:100%;box-sizing:border-box" id="gEditField" maxlength="300" value="${esc(e.text)}" autocomplete="off"><div style="display:flex;gap:8px;margin-top:8px"><button class="btn day" style="flex:1" data-gact="save" data-date="${d}" data-id="${e.id}">Save</button><button class="btn" style="flex:1" data-gact="cancel">Cancel</button></div></div>`
+    ? `<div style="margin:0 2px 8px"><input class="field" style="margin:0;width:100%;box-sizing:border-box" id="gEditField" maxlength="300" value="${esc(gEditDraft)}" autocomplete="off"><div style="display:flex;gap:8px;margin-top:8px"><button class="btn day" style="flex:1" data-gact="save" data-date="${d}" data-id="${e.id}">Save</button><button class="btn" style="flex:1" data-gact="cancel">Cancel</button></div></div>`
     : `<div style="display:flex;align-items:center;gap:6px;font-size:13px;line-height:1.6"><button data-gact="edit" data-date="${d}" data-id="${e.id}" style="flex:1;min-width:0;text-align:left;border:0;background:none;padding:2px 0;color:inherit;font:inherit;cursor:pointer">${esc(e.text)} <span class="muted">· ${gTime(e.at)}</span></button><button class="layout-log" style="padding:4px 6px" data-gact="del" data-date="${d}" data-id="${e.id}" aria-label="Delete this line">✕</button></div>`).join('');
 }
 function gAddRow(d, placeholder) {
@@ -890,7 +909,13 @@ function gAct(a, d, id) {
   const list = gList(d);
   if (a === 'add') { const t = (($('gNew') ? $('gNew').value : gDraft) || '').trim().slice(0, 300); if (!t) return; gDraft = ''; gSet(d, [...list, { id: 'g' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6), text: t, at: Date.now() }]); render(); }
   else if (a === 'del') { if (gEdit === id) gEdit = null; gSet(d, list.filter(e => e.id !== id)); render(); }
-  else if (a === 'edit') { gDraft = $('gNew') ? $('gNew').value : gDraft; gEdit = id; render(); }
+  else if (a === 'edit') {
+    const entry = list.find(e => e.id === id); if (!entry) return;
+    gDraft = $('gNew') ? $('gNew').value : gDraft;
+    gEdit = id; gEditDraft = entry.text; render();
+    const input = $('gEditField');
+    if (input) { input.focus(); input.setSelectionRange(input.value.length, input.value.length); }
+  }
   else if (a === 'save') { const t = ($('gEditField') ? $('gEditField').value : '').trim().slice(0, 300); gEdit = null; if (t) gSet(d, list.map(e => e.id === id ? { ...e, text: t } : e)); render(); }
   else if (a === 'cancel') { gEdit = null; render(); }
   else if (a === 'goto') { gDraft = ''; gEdit = null; viewDate = d; render(); loadDay(viewDate); const el = $('grateful'); if (el) el.scrollIntoView({ block: 'start' }); }
@@ -1296,7 +1321,7 @@ async function loadPrices(force) {
     const r = await cryptoPost('/api/crypto/quotes', { ids: S.crypto.holdings.map(h => h.id) });
     S.crypto.quotes = r.quotes; S.crypto.at = r.at; S.status.crypto = { at: Date.now(), ok: true, message: '' };
   } catch (e) { S.status.crypto = { at: Date.now(), ok: false, message: e.message }; }
-  cryptoLoading = false; save(); render();
+  cryptoLoading = false; save(); renderAfterRefresh();
 }
 function portfolioHtml() {
   const t = portfolioTotals(), st = S.status.crypto, up = t.delta >= 0, n = S.crypto.holdings.length;
@@ -1716,7 +1741,7 @@ function bind(root) {
   const rdNote = $('rdchkNote'); if (rdNote) rdNote.oninput = () => { rdDraft = rdNote.value; };
   root.querySelectorAll('[data-gact]').forEach(b => b.onclick = () => gAct(b.dataset.gact, b.dataset.date, b.dataset.id));
   const gNewEl = $('gNew'); if (gNewEl) gNewEl.oninput = () => { gDraft = gNewEl.value; };
-  const gEditEl = $('gEditField'); if (gEditEl) { gEditEl.focus(); gEditEl.setSelectionRange(gEditEl.value.length, gEditEl.value.length); }
+  const gEditEl = $('gEditField'); if (gEditEl) gEditEl.oninput = () => { gEditDraft = gEditEl.value; };
   if (view === 'review' && !viewLocked(view)) bindReview(root);
   if (view === 'settings') { const f = $('importFile'); if (f) f.onchange = importData; bindLock(); const dl = $('dictLang'); if (dl) dl.onchange = () => { S.settings.dictLang = dl.value; save(); }; }
   const checkDetails = root.querySelector('#dayCheckDetails');
@@ -2062,7 +2087,7 @@ const lockUnb64 = t => Uint8Array.from(atob(t.replace(/-/g, '+').replace(/_/g, '
 const lockRand = n => crypto.getRandomValues(new Uint8Array(n));
 async function lockCheckSupport() {
   try { lockSupported = !!(window.PublicKeyCredential && navigator.credentials && await PublicKeyCredential.isUserVerifyingPlatformAuthenticatorAvailable()); } catch { lockSupported = false; }
-  if (view === 'settings') render();
+  if (view === 'settings') renderAfterRefresh();
 }
 async function lockRegister() {
   const cred = await navigator.credentials.create({ publicKey: { challenge: lockRand(32), rp: { name: 'My Day', id: location.hostname }, user: { id: lockRand(16), name: 'my-day', displayName: 'My Day' }, pubKeyCredParams: [{ type: 'public-key', alg: -7 }, { type: 'public-key', alg: -257 }], authenticatorSelection: { authenticatorAttachment: 'platform', userVerification: 'required', residentKey: 'discouraged' }, timeout: 60000, attestation: 'none' } });
@@ -2350,8 +2375,10 @@ function sharedSettingsHtml() {
     ${!c.available?'<p class="mu">Check the connection first. Setup is enabled only when the shared connection service is available.</p>':''}<p class="mu">${S.status.sharedTasks && !S.status.sharedTasks.ok ? esc(S.status.sharedTasks.message) : S.sharedTasks ? 'Tasks last updated '+esc(sharedTime(S.sharedTasks.at)) : ''}</p></div></details>`;
 }
 async function sharedConnectionCheck() {
-  await loadSharedSources(viewDate);render();
-  const el=$('sec-shared');if(el){el.open=true;el.scrollIntoView({block:'start'});}
+  await loadSharedSources(viewDate);
+  if (view !== 'settings') return;
+  renderAfterRefresh();
+  if (!refreshRenderPending) { const el=$('sec-shared');if(el){el.open=true;el.scrollIntoView({block:'start'});} }
 }
 function connectSharedGoogle() {
   if (!connected() || !S.sharedConnection?.available) return toast('Check the shared connection in Settings first.');
@@ -2452,6 +2479,12 @@ document.addEventListener('visibilitychange', () => {
   if (view === 'inbox' && (!S.inbox || Date.now() - S.inbox.at > 5 * 60 * 1000)) loadInbox();
 });
 setInterval(() => { if (view === 'portfolio' && !document.hidden && !$('overlay').innerHTML) loadPrices(); }, 5 * 60 * 1000); // keeps prices fresh while the page is open
-setInterval(() => { if (!document.hidden) refreshMadridWeather(); if (rollDay() && connected() && !$('overlay').innerHTML) loadDay(viewDate); if (view === 'today' && viewDate === today() && !$('overlay').innerHTML && !document.hidden && !(document.activeElement && document.activeElement.id === 'rdchkNote')) render(); }, 60 * 1000); // keeps the now-line and "next" label current
+setInterval(() => {
+  if (!document.hidden) refreshMadridWeather();
+  const rolled = rollDay();
+  if ($('overlay').innerHTML) return;
+  if (rolled) { render(); if (connected()) loadDay(viewDate); return; }
+  if (!document.hidden && (refreshRenderPending || (view === 'today' && viewDate === today()))) renderAfterRefresh();
+}, 60 * 1000); // keeps the now-line and "next" label current, and retries a deferred redraw
 
 // Republish verified Sports layout after a stalled hosting build.
