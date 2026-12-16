@@ -1,6 +1,6 @@
 
 'use strict';
-const BUILD = '2026-12-14.typing.1';
+const BUILD = '2026-12-16.intake.1';
 const STORE_KEY = 'myday.v1';
 const MEETINGS_DB_URL = 'https://www.notion.so/6311b06337a4468bb661111f32c063b2';
 const TASKS_DB_URL = 'https://www.notion.so/2e2e528fadf88195bcedf39c537ae294';
@@ -97,7 +97,7 @@ function mailTime(ms) {
 }
 
 /* ---------- state ---------- */
-function blank() { return { reviews: {}, prep: {}, health: {}, cache: {}, tasks: null, inbox: null, tags: [], crypto: { holdings: [], quotes: {}, at: 0 }, settings: { baseUrl: '', appKey: '', theme: 'dark', hideBalances: false, weekDays: 7, hiddenCals: [] }, status: {}, healthAt: 0, demo: false }; }
+function blank() { return { reviews: {}, prep: {}, health: {}, cache: {}, tasks: null, inbox: null, tags: [], crypto: { holdings: [], quotes: {}, at: 0 }, intake: {}, settings: { baseUrl: '', appKey: '', intakeUrl: '', intakeKey: '', theme: 'dark', hideBalances: false, weekDays: 7, hiddenCals: [] }, status: {}, healthAt: 0, demo: false }; }
 function applySharedBlueMigration(settings) {
   if (settings.sharedBlue20261123) return false;
   settings.calColors = Object.assign({}, settings.calColors, { 'anaymatti@gmail.com': 0 });
@@ -534,6 +534,18 @@ async function loadDay(date) {
   loading = false; save(); renderAfterRefresh(); garminSync(false);
 }
 function mergeHealth(out) { for (const [d, v] of Object.entries(out.days || {})) S.health[d] = Object.assign(S.health[d] || {}, v); S.healthAt = Date.now(); }
+/* Daily intake totals from the Calorie Tracker, via the separate scoped intake service
+   (read-only key; aggregate totals only: kcal, macros, estimate flag). */
+async function loadIntake(days = 30) {
+  const base = (S.settings.intakeUrl || '').trim().replace(/\/$/, '');
+  if (!/^https?:\/\//.test(base) || !S.settings.intakeKey) return;
+  try {
+    const to = today(), r = await fetch(`${base}/api/intake?from=${addDays(to, -(days - 1))}&to=${to}`, { headers: { 'X-Intake-Key': S.settings.intakeKey } });
+    const body = await r.json().catch(() => null);
+    if (!r.ok) throw new Error((body && body.error) || `intake service ${r.status}`);
+    S.intake = body.intake || {}; S.intakeAt = Date.now(); save(); renderAfterRefresh();
+  } catch { /* keep the last copy */ }
+}
 async function syncHealth(days) {
   if (!connected()) return;
   try { const to = today(); mergeHealth(await api(`/api/days?from=${addDays(to, -(days - 1))}&to=${to}`)); S.status.health = { at: Date.now(), ok: true, message: '' }; }
@@ -715,9 +727,9 @@ function calLegendHtml(c) {
   return `<div class="legend">${names.map(n => `<span><i style="background:${calColor(n)}"></i>${esc(n)}</span>`).join('')}</div>`;
 }
 function healthLine(d, withTiles = true) {
-  const h = S.health[d] || {};
+  const h = S.health[d] || {}, ik = (S.intake || {})[d];
   const p = [h.sleepMinutes != null && `Slept ${dur(h.sleepMinutes)}`, h.restingHr != null && `resting ${Math.round(h.restingHr)} bpm`].filter(Boolean);
-  const tiles = withTiles && (h.steps != null || h.caloriesOut != null) ? `<div class="vit num">${h.steps != null ? `<div><b>${fmt(h.steps)}</b><span>steps so far</span></div>` : ''}${h.caloriesOut != null ? `<div><b>${fmt(h.caloriesOut)}</b><span>kcal burned so far</span></div>` : ''}</div>` : '';
+  const tiles = withTiles && (h.steps != null || h.caloriesOut != null || (ik && ik.kcal != null)) ? `<div class="vit num">${h.steps != null ? `<div><b>${fmt(h.steps)}</b><span>steps so far</span></div>` : ''}${h.caloriesOut != null ? `<div><b>${fmt(h.caloriesOut)}</b><span>kcal burned so far</span></div>` : ''}${ik && !ik.empty && ik.kcal != null ? `<div><b>${ik.hasEstimate ? '≈' : ''}${fmt(ik.kcal)}</b><span>${d === today() ? 'kcal eaten so far' : 'kcal eaten'}${ik.updatedAt ? ' · ' + new Date(ik.updatedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : ''}</span></div>` : ''}</div>` : '';
   return tiles + (p.length ? `<p class="health">${p.join(' · ')}</p>` : '');
 }
 function bucketTasks(open, date) {
@@ -923,11 +935,12 @@ function gAct(a, d, id) {
 function dayCheckinHtml(d, needReview) {
   const r = readiness(d), entry = S.reviews[d] || {}, h = S.health[d] || {}, locked = lockedNow();
   // One line that is always visible: steps, HRV, calories burned and water. Tap the chevron for the detail and the counters.
-  const line = [r.pending ? 'Readiness pending' : '', h.steps != null ? `${fmt(h.steps)} steps` : '', typeof h.hrv === 'number' ? `HRV ${Math.round(h.hrv)} ms` : '', h.caloriesOut != null ? `${fmt(h.caloriesOut)} kcal` : '', `💧 ${entry.water || 0}`, drank(entry) ? `🍺 ${drinkTotal(entry)}` : '', gList(d).length ? `🙏 ${gList(d).length}` : ''].filter(Boolean).map(x => `<span style="white-space:nowrap">${esc(x)}</span>`).join(' · ');
+  const ik = (S.intake || {})[d];
+  const line = [r.pending ? 'Readiness pending' : '', h.steps != null ? `${fmt(h.steps)} steps` : '', typeof h.hrv === 'number' ? `HRV ${Math.round(h.hrv)} ms` : '', h.caloriesOut != null ? `${fmt(h.caloriesOut)} kcal` : '', ik && !ik.empty && ik.kcal != null ? `${ik.hasEstimate ? '≈' : ''}${fmt(ik.kcal)} eaten` : '', `💧 ${entry.water || 0}`, drank(entry) ? `🍺 ${drinkTotal(entry)}` : '', gList(d).length ? `🙏 ${gList(d).length}` : ''].filter(Boolean).map(x => `<span style="white-space:nowrap">${esc(x)}</span>`).join(' · ');
   const review = needReview ? `<div class="card ycard cardhead"><span><b class="ckh">Review</b> <span class="muted">· ${esc(rdDate(addDays(d, -1)))} · not logged</span></span><button class="layout-log" data-act="review-yesterday">Log it ›</button></div>` : '';
   const gm = gMissed(), gmiss = gm ? `<div class="card ycard cardhead"><span><b class="ckh">Grateful</b> <span class="muted">· nothing on ${esc(rdDate(gm.date))}${gm.more ? ` · + ${gm.more} more` : ''}</span></span><button class="layout-log" data-gact="goto" data-date="${gm.date}">Add it ›</button></div>` : '';
   const check = r.pending ? '' : `<div class="card layout-checkin">${readinessCheckHtml(d, r, entry)}</div>`;
-  const today = `<div class="card layout-checkin"><div class="ctitle cardhead"><b class="ckh">Today so far</b> <span class="muted">· ${esc(rdDate(d))}</span></div><details class="layout-checkin" id="dayCheckDetails" ${dayCheckOpen ? 'open' : ''}><summary><span class="muted ckline">${line}</span><span class="layout-chevron">⌄</span><span class="ckbtns"><button class="ckbtn layout-water" data-cnt data-date="${d}" data-key="water" data-by="1" aria-label="Add a glass of water">+ 💧 Water</button>${drank(entry) && !locked ? `<button class="ckbtn layout-beer" data-cnt data-date="${d}" data-key="beer" data-by="1" aria-label="Add a beer">+ 🍺 Beer</button>` : ''}</span></summary><div class="layout-checkin-content">${r.pending ? readinessCard(d) : ''}${healthLine(d, false)}<div class="track" style="margin-top:8px">${trackHtml(d, false, locked)}</div>${gSectionHtml(d)}</div></details></div>`;
+  const today = `<div class="card layout-checkin"><div class="ctitle cardhead"><b class="ckh">Today so far</b> <span class="muted">· ${esc(rdDate(d))}</span></div><details class="layout-checkin" id="dayCheckDetails" ${dayCheckOpen ? 'open' : ''}><summary><span class="muted ckline">${line}</span><span class="layout-chevron">⌄</span><span class="ckbtns"><button class="ckbtn layout-water" data-cnt data-date="${d}" data-key="water" data-by="1" aria-label="Add a glass of water">+ 💧 Water</button>${drank(entry) && !locked ? `<button class="ckbtn layout-beer" data-cnt data-date="${d}" data-key="beer" data-by="1" aria-label="Add a beer">+ 🍺 Beer</button>` : ''}</span></summary><div class="layout-checkin-content">${r.pending ? readinessCard(d) : ''}${healthLine(d, false)}${ik && !ik.empty && ik.kcal != null ? `<div class="vit num" style="margin-top:10px"><div><b>${ik.hasEstimate ? '≈' : ''}${fmt(ik.kcal)}</b><span>${d === ymd(new Date()) ? 'kcal eaten so far' : 'kcal eaten'}${ik.updatedAt ? ' · ' + new Date(ik.updatedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : ''}</span></div></div>` : ''}${ik && !ik.empty && ik.hasEstimate ? `<div class="estnote">Eaten includes photo estimates, so it can be off. <a href="https://caloriesin-n-out.github.io/Calorie-tracker/" target="_blank" rel="noopener">Check entries in Calorie Tracker ›</a></div>` : ''}${ik && !ik.empty && !ik.hasEstimate ? `<p class="health" style="margin-top:8px"><a href="https://caloriesin-n-out.github.io/Calorie-tracker/" target="_blank" rel="noopener">Check entries in Calorie Tracker ›</a></p>` : ''}<div class="track" style="margin-top:8px">${trackHtml(d, false, locked)}</div>${gSectionHtml(d)}</div></details></div>`;
   return review + gmiss + check + today;
 }
 /* ----- wake-up alarm: one tap sends the time to the automation app on your phone, which sets it in Sleep ----- */
@@ -1430,7 +1443,13 @@ function settingsHtml() {
         <button class="btn" data-act="sync-all">Refresh everything</button>
       </div>
       <div id="checkOut"></div>
-      ${row('Calendar', st.cal)}${row('Tasks', st.tasks)}${row('Mail', st.mail)}${row('Health', st.health)}</div></details>
+      ${row('Calendar', st.cal)}${row('Tasks', st.tasks)}${row('Mail', st.mail)}${row('Health', st.health)}</div>
+      <h3 style="margin-top:18px">Food intake (from Calorie tracker)</h3>
+      <p class="muted">The separate intake service. The read key below can only read daily totals; it cannot write, and it never carries meals or photos.</p>
+      <label class="lbl2" for="intakeUrl">Intake service address</label>
+      <input class="field" style="margin-top:0" id="intakeUrl" inputmode="url" autocapitalize="off" value="${esc(S.settings.intakeUrl || '')}" placeholder="https://meal-scan.yourname.workers.dev">
+      <label class="lbl2" for="intakeKey">Intake read key</label>
+      <input class="field" style="margin-top:0" id="intakeKey" type="password" autocomplete="off" value="${esc(S.settings.intakeKey || '')}" placeholder="paste your intake read key"></details>
     ${secOpenTag('display', 'Display')}
       <span class="lbl2" style="margin-top:0">Theme</span>
       <div class="seg">${[['dark', 'Dark'], ['light', 'Light'], ['auto', 'Match phone']].map(([k, l]) => `<button data-theme-set="${k}" class="${S.settings.theme === k ? 'on' : ''}">${l}</button>`).join('')}</div>
@@ -1865,6 +1884,8 @@ function saveAlarmSettings() {
 function saveConn() {
   S.settings.appKey = ($('appKey') ? $('appKey').value : S.settings.appKey).trim();
   S.settings.baseUrl = ($('baseUrl') ? $('baseUrl').value : S.settings.baseUrl).trim();
+  S.settings.intakeUrl = ($('intakeUrl') ? $('intakeUrl').value : S.settings.intakeUrl || '').trim();
+  S.settings.intakeKey = ($('intakeKey') ? $('intakeKey').value : S.settings.intakeKey || '').trim();
   save();
 }
 let toastTimer;
@@ -2251,12 +2272,14 @@ function loadDemo() {
     if (i % 4 !== 0) S.reviews[d] = { mood: Math.min(5, Math.max(1, S.health[d].sleepMinutes >= 420 ? mood + 1 : mood)), energy: 1 + (seed % 5), tags: [['Work'], ['Work', 'Run'], ['Social', 'Family', 'Golf 9'], ['Rest'], ['Work', 'Learning', 'Padel']][i % 5], did: ['Busy day of meetings, then a run.', 'Dinner with friends.', 'Quiet day, caught up on admin.', 'Long planning session.'][i % 4], win: i % 3 ? '' : 'Finished the report', updatedAt: Date.now() - i, demo: true };
   }
   S.health[t] = Object.assign(S.health[t] || {}, { steps: 5240, caloriesOut: 1860, sleepMinutes: 432, sleepDeepMin: 74, sleepRemMin: 98, restingHr: 56, hrv: 46 });
+  S.intake = { [t]: { kcal: 960, protein: 58, carbs: 96, fat: 34, hasEstimate: true, estimateKcal: 620, updatedAt: new Date().toISOString() } };
+  S.reviews[t] = Object.assign(S.reviews[t] || {}, { readinessCheck: { v: 'correct', note: '', score: 7, at: Date.now() } });
   S.health[addDays(t, -1)] = Object.assign(S.health[addDays(t, -1)] || {}, { steps: 9120 });
   S.crypto = { holdings: [{ id: 1, symbol: 'BTC', name: 'Bitcoin', amount: 0.05 }, { id: 1027, symbol: 'ETH', name: 'Ethereum', amount: 1.2 }, { id: 74, symbol: 'DOGE', name: 'Dogecoin', amount: 1500 }], quotes: {}, at: 0 };
   S.demo = true; S.status = {}; save();
 }
 function removeDemo() {
-  S.demo = false; S.cache = {}; S.tasks = null; S.inbox = null; S.health = {}; S.status = {}; S.crypto = { holdings: [], quotes: {}, at: 0 };
+  S.demo = false; S.cache = {}; S.tasks = null; S.inbox = null; S.health = {}; S.intake = {}; S.status = {}; S.crypto = { holdings: [], quotes: {}, at: 0 };
   for (const [d, r] of Object.entries(S.reviews)) if (r.demo) delete S.reviews[d];
   save();
 }
@@ -2461,9 +2484,15 @@ render();
     else setTimeout(() => { if (q === 'task') openAddTask(); else openEventForm({ date: today() }); }, 0);
   }
 }
+{ const qp = new URLSearchParams(location.search);
+  if (qp.has('demo') && !S.demo) loadDemo();
+  if (qp.has('opencheck')) dayCheckOpen = true;
+  if (qp.has('opencheck')) setTimeout(() => { const el = document.getElementById('dayCheckDetails'); if (el) (el.closest('.card') || el).scrollIntoView({ block: 'start' }); }, 300);
+  if (qp.has('demo') || qp.has('opencheck')) render(); }
 lockCheckSupport();
 refreshMadridWeather();
 SharedBackup.auto('myday', () => (Object.keys(S.reviews).length || Object.keys(S.sports.plans).length ? backupObject(!!S.settings.backupHoldings) : null));
+loadIntake(30);
 if (connected()) {
   loadDay(viewDate); loadInbox(); loadPrices();
   if (!Object.keys(S.health).length) syncHealth(30); else if (Date.now() - S.healthAt > 30 * 60 * 1000) syncHealth(7);
