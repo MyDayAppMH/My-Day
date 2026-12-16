@@ -1,6 +1,6 @@
 
 'use strict';
-const BUILD = '2026-12-16.intake.1';
+const BUILD = '2026-12-16.intake.2';
 const STORE_KEY = 'myday.v1';
 const MEETINGS_DB_URL = 'https://www.notion.so/6311b06337a4468bb661111f32c063b2';
 const TASKS_DB_URL = 'https://www.notion.so/2e2e528fadf88195bcedf39c537ae294';
@@ -536,15 +536,42 @@ async function loadDay(date) {
 function mergeHealth(out) { for (const [d, v] of Object.entries(out.days || {})) S.health[d] = Object.assign(S.health[d] || {}, v); S.healthAt = Date.now(); }
 /* Daily intake totals from the Calorie Tracker, via the separate scoped intake service
    (read-only key; aggregate totals only: kcal, macros, estimate flag). */
+let intakeReadId = 0;
+let intakeStatus = '';
+function setIntakeStatus(text) {
+  intakeStatus = text;
+  const el = $('intakeStatus');
+  if (el) el.textContent = text;
+}
 async function loadIntake(days = 30) {
-  const base = (S.settings.intakeUrl || '').trim().replace(/\/$/, '');
-  if (!/^https?:\/\//.test(base) || !S.settings.intakeKey) return;
+  const id = ++intakeReadId;
+  const base = (S.settings.intakeUrl || '').trim().replace(/\/$/, ''), key = S.settings.intakeKey;
+  if (!/^https?:\/\//.test(base) || !key) {
+    setIntakeStatus('Intake not set up. Save the service address and read key above.');
+    return;
+  }
+  setIntakeStatus('Checking food intake…');
   try {
-    const to = today(), r = await fetch(`${base}/api/intake?from=${addDays(to, -(days - 1))}&to=${to}`, { headers: { 'X-Intake-Key': S.settings.intakeKey } });
+    const to = today(), r = await fetch(`${base}/api/intake?from=${addDays(to, -(days - 1))}&to=${to}`, {
+      headers: { 'X-Intake-Key': key }, cache: 'no-store', signal: globalThis.AbortSignal?.timeout?.(12000),
+    });
+    if (id !== intakeReadId) return;
+    if (r.status === 401 || r.status === 403) return setIntakeStatus('The intake service rejected the read key.');
+    if (!r.ok) return setIntakeStatus(`The intake service returned an error (${r.status}).`);
     const body = await r.json().catch(() => null);
-    if (!r.ok) throw new Error((body && body.error) || `intake service ${r.status}`);
-    S.intake = body.intake || {}; S.intakeAt = Date.now(); save(); renderAfterRefresh();
-  } catch { /* keep the last copy */ }
+    if (id !== intakeReadId) return;
+    if (!body?.intake || typeof body.intake !== 'object' || Array.isArray(body.intake)) {
+      return setIntakeStatus('The intake service returned an unexpected response.');
+    }
+    S.intake = body.intake; S.intakeAt = Date.now(); save();
+    const current = S.intake[today()];
+    setIntakeStatus(current && !current.empty && typeof current.kcal === 'number'
+      ? "Today's food totals loaded." : current?.empty
+        ? 'Connected. Calorie Tracker reports no entries for today.' : 'Connected. No food totals received for today yet.');
+    if (view !== 'settings') renderAfterRefresh();
+  } catch {
+    if (id === intakeReadId) setIntakeStatus('Could not reach the intake service. Try Refresh intake.');
+  }
 }
 async function syncHealth(days) {
   if (!connected()) return;
@@ -601,7 +628,7 @@ function renderAfterRefresh() {
   // A background redraw would remove the live field and dismiss the phone keyboard.
   const active = document.activeElement;
   const unsavedSettings = view === 'settings' && Object.entries({
-    baseUrl: S.settings.baseUrl, appKey: S.settings.appKey, alarmHook: S.settings.alarmWebhook || '',
+    baseUrl: S.settings.baseUrl, appKey: S.settings.appKey, intakeUrl: S.settings.intakeUrl, intakeKey: S.settings.intakeKey, alarmHook: S.settings.alarmWebhook || '',
     alarmT0: alarmTimes()[0], alarmT1: alarmTimes()[1], alarmT2: alarmTimes()[2],
     sbUrl: SharedBackup.url(), sbTok: SharedBackup.token(), sbHold: !!S.settings.backupHoldings
   }).some(([id, saved]) => {
@@ -1443,13 +1470,16 @@ function settingsHtml() {
         <button class="btn" data-act="sync-all">Refresh everything</button>
       </div>
       <div id="checkOut"></div>
-      ${row('Calendar', st.cal)}${row('Tasks', st.tasks)}${row('Mail', st.mail)}${row('Health', st.health)}</div>
+      ${row('Calendar', st.cal)}${row('Tasks', st.tasks)}${row('Mail', st.mail)}${row('Health', st.health)}
       <h3 style="margin-top:18px">Food intake (from Calorie tracker)</h3>
       <p class="muted">The separate intake service. The read key below can only read daily totals; it cannot write, and it never carries meals or photos.</p>
       <label class="lbl2" for="intakeUrl">Intake service address</label>
-      <input class="field" style="margin-top:0" id="intakeUrl" inputmode="url" autocapitalize="off" value="${esc(S.settings.intakeUrl || '')}" placeholder="https://meal-scan.yourname.workers.dev">
+      <input class="field" style="margin-top:0" id="intakeUrl" inputmode="url" autocapitalize="off" value="${esc(S.settings.intakeUrl || '')}" placeholder="https://your-intake-service.workers.dev">
       <label class="lbl2" for="intakeKey">Intake read key</label>
-      <input class="field" style="margin-top:0" id="intakeKey" type="password" autocomplete="off" value="${esc(S.settings.intakeKey || '')}" placeholder="paste your intake read key"></details>
+      <input class="field" style="margin-top:0" id="intakeKey" type="password" autocomplete="off" value="${esc(S.settings.intakeKey || '')}" placeholder="paste your intake read key">
+      <p class="muted" style="font-size:13px">Use Save above after changing these fields.</p>
+      <button class="btn" data-act="intake-refresh">Refresh intake</button>
+      <p class="muted" id="intakeStatus" role="status" style="font-size:13px">${esc(intakeStatus)}</p></div></details>
     ${secOpenTag('display', 'Display')}
       <span class="lbl2" style="margin-top:0">Theme</span>
       <div class="seg">${[['dark', 'Dark'], ['light', 'Light'], ['auto', 'Match phone']].map(([k, l]) => `<button data-theme-set="${k}" class="${S.settings.theme === k ? 'on' : ''}">${l}</button>`).join('')}</div>
@@ -1832,7 +1862,8 @@ async function act(a) {
   else if (a === 'wake-toggle') { wakeOpen = !wakeOpen; render(); }
   else if (a === 'wake-pick') openWakePicker();
   else if (a === 'alarm-save') { saveAlarmSettings(); toast('Saved'); }
-  else if (a === 'save-conn') { saveConn(); toast('Saved'); }
+  else if (a === 'save-conn') { saveConn(); toast('Saved'); loadIntake(); }
+  else if (a === 'intake-refresh') loadIntake();
   else if (a === 'connect') {
     saveConn(); const base = baseUrl();
     if (base === null) return toast('Enter the Worker address first.');
@@ -1854,7 +1885,7 @@ async function act(a) {
       out.innerHTML = `<div class="${r.calendarConnected && full && r.connected && r.notion && r.meetingsDb ? 'okbox' : 'errbox'}">${lines.join('<br>')}</div>`;
     } catch (e) { out.innerHTML = `<div class="errbox">${esc(e.message)}</div>`; }
   }
-  else if (a === 'sync-all') { saveConn(); await syncHealth(30); loadInbox(); loadDay(view === 'review' ? reviewDate : viewDate); }
+  else if (a === 'sync-all') { saveConn(); loadIntake(); await syncHealth(30); loadInbox(); loadDay(view === 'review' ? reviewDate : viewDate); }
   else if (a === 'sb-save' || a === 'sb-refresh') {
     SharedBackup.setup($('sbUrl').value, $('sbTok').value); S.settings.backupHoldings = $('sbHold').checked; save();
     if (!SharedBackup.configured()) { sbMsg = { ok: false, text: 'Enter the Pocket CRM access token first.' }; return render(); }
