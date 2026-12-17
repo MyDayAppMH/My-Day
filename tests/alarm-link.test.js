@@ -160,3 +160,45 @@ test('the app runs the cleanup when it loads settings', () => {
   const app = require('node:fs').readFileSync(require('node:path').join(__dirname, '..', '1-myday-weather-only.js'), 'utf8');
   assert.match(app, /AlarmLink\.dropLegacySettings\(s\.settings\)/);
 });
+
+// ---- pairing key (direct set) ----
+const KEY = '00112233445566778899aabbccddeeff';
+
+test('the pairing key is read only from an exact #pair=<32 hex> fragment', () => {
+  assert.equal(L.readPairFragment('#pair=' + KEY), KEY);
+  for (const h of ['', '#', '#pair=', '#pair=' + KEY.toUpperCase(), '#pair=' + KEY + '0', '#pair=' + KEY.slice(1), '#pair=zz' + KEY.slice(2),
+    '#x=1&pair=' + KEY, ' #pair=' + KEY, '#pair=' + KEY + '&x=1', '#pair=' + KEY + '\n', null, undefined, 7])
+    assert.equal(L.readPairFragment(h), null, String(h));
+});
+
+test('intent link adds the key after the time and never anywhere else', () => {
+  const fb = L.buildFallbackUrl('07:30', 'https://mydayappmh.github.io/My-Day/');
+  const url = L.buildIntentUrl('07:30', fb, KEY);
+  assert.ok(url.startsWith('intent://propose?t=07:30&k=' + KEY + '#Intent;scheme=mydayalarm;'));
+  assert.equal(url.split(KEY).length - 1, 1, 'the key appears exactly once');
+  assert.equal(fb.includes(KEY), false, 'the key never goes into the fallback address');
+  assert.equal(decodeURIComponent(url.split('S.browser_fallback_url=')[1]).includes(KEY), false);
+  assert.equal(L.buildIntentUrl('07:30', fb, null), L.buildIntentUrl('07:30', fb), 'no key: the link is unchanged');
+});
+
+test('a malformed key is refused, not sent', () => {
+  for (const k of ['abc', KEY.toUpperCase(), KEY + '0', KEY.slice(0, 31), '07:30&arm=1', KEY.slice(0, 30) + '#I', 7, {}])
+    assert.throws(() => L.buildIntentUrl('07:30', undefined, k), String(k));
+});
+
+test('key helpers validate strictly', () => {
+  assert.equal(L.isValidKey(KEY), true);
+  for (const k of ['', KEY + '0', KEY.slice(1), KEY.replace('0', 'g'), null, undefined, 123]) assert.equal(L.isValidKey(k), false, String(k));
+});
+
+test('pairing wiring in the app: key saved from the fragment, stripped from the address, not in backups', () => {
+  const fs = require('node:fs');
+  const src = fs.readFileSync(require('node:path').join(__dirname, '..', '1-myday-weather-only.js'), 'utf8');
+  assert.match(src, /readPairFragment\(location\.hash\)/);
+  assert.match(src, /replaceState\(null, '', location\.pathname \+ location\.search\)/, 'fragment is removed after reading');
+  const backup = src.slice(src.indexOf('function backupObject'), src.indexOf('function mergeBackup'));
+  assert.equal(/alarmKey|settings/.test(backup), false, 'the key is never part of a backup or export');
+  const calls = src.match(/buildFallbackUrl\([^)]*\)/g) || [];
+  assert.ok(calls.length >= 1 && calls.every(c => !/key/i.test(c)), 'the fallback is built without the key');
+  assert.equal(/console\.(log|info|warn|error)\([^)]*alarmKey/.test(src), false, 'the key is never logged');
+});

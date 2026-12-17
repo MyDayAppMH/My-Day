@@ -1,12 +1,15 @@
 /*
- * Hand-off from the Wake up card to the native alarm companion app.
+ * Hand-off from the Wake up card to the native alarm companion app. It is MyDay's only alarm path.
  *
- * The link carries ONE thing: a proposed time, HH:mm. It cannot arm, cancel or replace anything:
- * the companion app shows the next date, time and time zone and waits for a tap on its own screen.
- * No tokens, webhook URLs or other settings ever go into this link. It is MyDay's only alarm path.
+ * The link carries a proposed time, HH:mm, and, once you have paired the two apps, a pairing key.
+ *  - Without a valid key the companion only shows its own confirmation screen: nothing is set until you tap there.
+ *  - With the key the companion sets the wake-up itself and posts a notification saying what it set.
+ * The key is a random 128-bit value made by the companion. It reaches MyDay once, in the URL fragment (which a
+ * browser never sends to any server), and lives only in this phone's MyDay storage. It is not part of any backup or
+ * export. It goes into the intent link but NEVER into the fallback URL, so it cannot end up in a page address.
+ * No webhook URLs, tokens or other settings go into the link.
  *
- * MyDay therefore cannot know whether an alarm is set. It may say "Opened alarm app" or "Check in app",
- * never "Armed".
+ * MyDay cannot see whether an alarm is set. It says "Sent ... to the alarm app", never "Armed".
  */
 (function (root) {
   'use strict';
@@ -16,6 +19,8 @@
   var HOST = 'propose';
   var TIME_RE = /^([01][0-9]|2[0-3]):[0-5][0-9]$/;
   var DETECT_MS = 2000;
+  var KEY_RE = /^[0-9a-f]{32}$/;
+  var PAIR_PREFIX = '#pair=';
 
   function isValidTime(t) { return typeof t === 'string' && TIME_RE.test(t); }
 
@@ -28,10 +33,21 @@
     return u.origin + u.pathname + '?' + MISSING_PARAM + '=missing&t=' + time;
   }
 
-  /** Chrome intent link; same shape the app already uses for Pocket CRM. The fallback is MyDay's own page. */
-  function buildIntentUrl(time, fallbackUrl) {
+  function isValidKey(k) { return typeof k === 'string' && KEY_RE.test(k); }
+
+  /** The pairing key from a page address fragment ("#pair=<32 hex>"), or null. Anything else is ignored. */
+  function readPairFragment(hash) {
+    if (typeof hash !== 'string' || hash.indexOf(PAIR_PREFIX) !== 0) return null;
+    var k = hash.slice(PAIR_PREFIX.length);
+    return isValidKey(k) ? k : null;
+  }
+
+  /** Chrome intent link; same shape the app already uses for Pocket CRM. The fallback is MyDay's own page.
+   *  The optional key is only ever added here, never to the fallback. */
+  function buildIntentUrl(time, fallbackUrl, key) {
     if (!isValidTime(time)) throw new Error('Invalid time: ' + time);
-    return 'intent://' + HOST + '?t=' + time + '#Intent;scheme=' + SCHEME +
+    if (key !== undefined && key !== null && !isValidKey(key)) throw new Error('Invalid pairing key');
+    return 'intent://' + HOST + '?t=' + time + (key ? '&k=' + key : '') + '#Intent;scheme=' + SCHEME +
       ';action=android.intent.action.VIEW;package=' + PACKAGE +
       (fallbackUrl ? ';S.browser_fallback_url=' + encodeURIComponent(fallbackUrl) : '') + ';end';
   }
@@ -99,7 +115,7 @@
     }
   }
 
-  var api = { PACKAGE: PACKAGE, SCHEME: SCHEME, HOST: HOST, DETECT_MS: DETECT_MS, isValidTime: isValidTime, buildIntentUrl: buildIntentUrl, buildFallbackUrl: buildFallbackUrl, readMissingReturn: readMissingReturn, dropLegacySettings: dropLegacySettings, MISSING_PARAM: MISSING_PARAM, isAndroid: isAndroid, launch: launch };
+  var api = { PACKAGE: PACKAGE, SCHEME: SCHEME, HOST: HOST, DETECT_MS: DETECT_MS, isValidTime: isValidTime, buildIntentUrl: buildIntentUrl, buildFallbackUrl: buildFallbackUrl, readMissingReturn: readMissingReturn, dropLegacySettings: dropLegacySettings, isValidKey: isValidKey, readPairFragment: readPairFragment, MISSING_PARAM: MISSING_PARAM, isAndroid: isAndroid, launch: launch };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.AlarmLink = api;
 })(typeof self !== 'undefined' ? self : this);

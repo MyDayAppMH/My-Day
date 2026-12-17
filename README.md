@@ -82,7 +82,9 @@ Tested with simulated Google, Gmail and Notion, and in a phone-sized browser. **
 
 ## Wake-up alarm (MyDay Alarm app)
 The Wake up card hands a time to the **MyDay Alarm** Android app. There is no other path: the MacroDroid webhook and the "Alarm path" setting are gone.
-- A tap opens the app with only the proposed time (`intent://propose?t=HH:mm`, package `com.mydaycompanion.alarm`). You confirm the next date, time and time zone there. MyDay never sets, replaces or cancels the alarm and cannot see whether it is set, so it says "Opened alarm app ... Check in app", never "Armed".
+- **Not paired:** a tap opens the app with only the proposed time (`intent://propose?t=HH:mm`, package `com.mydaycompanion.alarm`). You confirm the next date, time and time zone there. MyDay says "Opened alarm app ... Check in app", never "Armed".
+- **Paired (no tap in the app):** open MyDay Alarm and tap **Pair with MyDay** once. The app creates a random key and opens MyDay with it in the address fragment (`#pair=...`, which a browser never sends to a server). MyDay stores it on that phone only and removes it from the address. From then on a tap sends `...?t=HH:mm&k=KEY`; the app sets the wake-up itself, replacing the previous wake-up, and posts a notification saying what it set. The key is never in the fallback address, a backup or an export. **Settings → Alarm → Forget pairing** removes it; resetting in the app invalidates it. A link without the right key still only asks.
+- MyDay cannot see whether the alarm is set. It says "Sent HH:mm to your alarm app", and the notification from MyDay Alarm is the confirmation.
 - If the app is missing or turned off, MyDay says nothing was set and points to the Clock app.
 - MyDay makes no network call for an alarm. The app works offline.
 - **Upgrading:** the first time this version loads, it forgets the old webhook link, the old path switch and any old "Requested ..." record stored on that phone. Quick times and everything else are kept. To go back to MacroDroid you would have to paste its link again.
