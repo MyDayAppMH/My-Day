@@ -262,3 +262,18 @@ test('wiring: "Open alarm app" only opens the app; the card shows an answer only
   const openFn = src.slice(src.indexOf('function openAlarmApp'), src.indexOf('function checkAlarm'));
   assert.equal(/buildIntentUrl|alarmKey/.test(openFn), false, 'Open sends neither a time nor the key');
 });
+
+test('wiring: an alarm answer keeps the view steady (scroll to the card, no refetch of fresh data), and only after it verified', () => {
+  const fs = require('node:fs');
+  const src = fs.readFileSync(require('node:path').join(__dirname, '..', '1-myday-weather-only.js'), 'utf8');
+  const block = src.slice(src.indexOf('readCallbackFragment(location.hash)'), src.indexOf('const isPaired'));
+  assert.match(block, /if \(!ok\) return;[\s\S]*showWakeCard\(\)/, 'scrolling only follows a verified answer');
+  assert.match(block, /alarmReturn = true/);
+  assert.match(src, /const quickReturn = alarmReturn && !!S\.cache\[viewDate\] && Date\.now\(\) - S\.cache\[viewDate\]\.at < 10 \* 60 \* 1000/, 'only skips when the data is under 10 minutes old');
+  assert.match(src, /if \(!quickReturn\) refreshMadridWeather\(\)/);
+  assert.match(src, /if \(!quickReturn\) loadIntake\(30\)/);
+  assert.match(src, /if \(connected\(\) && !quickReturn\)/);
+  assert.match(src, /id="wakeCard"/);
+  const normalBoot = src.slice(src.indexOf('const quickReturn'), src.indexOf("document.addEventListener('visibilitychange', () => {\n  if (document.visibilityState !== 'visible') return;"));
+  assert.equal((normalBoot.match(/quickReturn/g) || []).length >= 4, true);
+});

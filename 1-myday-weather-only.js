@@ -1,6 +1,6 @@
 
 'use strict';
-const BUILD = '2026-12-17.alarm.3';
+const BUILD = '2026-12-17.alarm.4';
 const STORE_KEY = 'myday.v1';
 const MEETINGS_DB_URL = 'https://www.notion.so/6311b06337a4468bb661111f32c063b2';
 const TASKS_DB_URL = 'https://www.notion.so/2e2e528fadf88195bcedf39c537ae294';
@@ -984,16 +984,18 @@ let wakeBusy = false, wakeNote = null; // session only: a launch in progress / t
   setTimeout(() => toast('Paired with MyDay Alarm. Wake-up taps now set the alarm directly.'), 600);
 })();
 // The alarm app answers a direct set (and "Check") by opening MyDay with a signed #alarm=... address. Only a fresh answer signed with this phone's key is believed.
+let alarmReturn = false; // true when this page load is the alarm app answering: keep the view steady instead of reloading everything
 (function () {
   if (typeof AlarmLink === 'undefined') return;
   const cb = AlarmLink.readCallbackFragment(location.hash);
   if (cb === null) return;
+  alarmReturn = true;
   history.replaceState(null, '', location.pathname + location.search);
   AlarmLink.verifyCallback(cb, S.settings.alarmKey, Date.now()).then(ok => {
     if (!ok) return;
     const prev = S.settings.alarmLast && S.settings.alarmLast.via === 'companion' ? S.settings.alarmLast : {};
     S.settings.alarmLast = Object.assign({}, prev, { via: 'companion', direct: true, status: cb.state, trigger: cb.trigger, checkedAt: cb.at, at: prev.at || cb.at });
-    wakeOpen = true; wakeNote = null; save(); render();
+    wakeOpen = true; wakeNote = null; save(); render(); showWakeCard();
   });
 })();
 const isPaired = () => typeof AlarmLink !== 'undefined' && AlarmLink.isValidKey(S.settings.alarmKey);
@@ -1017,9 +1019,14 @@ function wakeCardHtml() {
   const confirmedHtml = !(last && last.status) ? '' : `<div style="margin:10px 0 0"><div style="font-weight:600;font-size:15px">${last.status === 'set' ? 'Alarm set for ' + fmt(last.trigger) : last.status === 'none' ? 'No wake-up is set' : 'Wake-up is paused'}</div><div class="muted" style="font-size:12px;margin-top:1px">${last.status === 'suspended' ? 'The alarm app needs a permission before it can ring. Open it to fix.' : 'Confirmed by MyDay Alarm at ' + clock(last.checkedAt) + '.'} If you change it in the alarm app, tap Check.</div>${chips}</div>`;
   const lastHtml = last && last.status ? confirmedHtml : !last ? '' : `<div style="margin:10px 0 0"><div style="font-weight:600;font-size:15px">${last.direct ? 'Sent' : 'Opened alarm app with'} ${esc(last.time)}${last.direct ? ' to your alarm app' : ''}</div><div class="muted" style="font-size:12px;margin-top:1px">${when} · ${last.direct ? 'MyDay cannot see whether it is set. A notification from MyDay Alarm says what was set.' : 'MyDay cannot see whether it is set. Check in app.'}</div>${chips}</div>`;
   const noteHtml = !wakeNote ? '' : `<div role="alert" style="margin:10px 0 0;font-size:13px"><b>${wakeNote.why === 'android' ? 'The alarm app only opens on your Android phone.' : wakeNote.why === 'missing' ? 'The alarm app is not installed or is turned off, so nothing was set.' : 'Could not open the alarm app, so nothing was set.'}</b><div class="muted" style="margin-top:3px">${wakeNote.why === 'android' ? 'Open this page on the phone, or set the alarm in the Clock app.' : wakeNote.why === 'missing' ? `Install or enable “MyDay Alarm”, then try again. To wake up on time now, set ${esc(wakeNote.time)} in the Clock app.` : 'Open “MyDay Alarm” on your phone and tap Arm, or set the alarm in the Clock app. If it is not installed, install it first.'}</div>${wakeNote.why === 'android' ? '' : `<div class="chips" style="margin:8px 0 0"><button class="chip" data-act="wake-retry">Try again</button></div>`}</div>`;
-  return `<div class="card layout-checkin"><div class="ckrow one cardhead"><div><b class="ckh">Wake up</b></div><button class="layout-log" data-act="wake-toggle">Hide</button></div>
+  return `<div class="card layout-checkin" id="wakeCard"><div class="ckrow one cardhead"><div><b class="ckh">Wake up</b></div><button class="layout-log" data-act="wake-toggle">Hide</button></div>
     <div class="rdbox"><div class="muted" style="font-size:12px;margin:-4px 0 8px">${isPaired() ? 'paired: the alarm app sets it and sends you a notification' : 'opens your alarm app, where you confirm it'}</div><div class="chips" style="margin:0">${alarmTimes().map(t => `<button class="chip" data-wake="${esc(t)}">${esc(t)}</button>`).join('')}<button class="chip" data-act="wake-pick">Pick a time…</button></div>
     ${noteHtml}${lastHtml}</div></div>`;
+}
+/** After the alarm app's answer the page has just loaded: put the Wake up card in view, where you left off. */
+function showWakeCard() {
+  const go = () => { const el = $('wakeCard'); if (el) el.scrollIntoView({ block: 'center' }); };
+  go(); requestAnimationFrame(go); setTimeout(go, 500);
 }
 /** Open the alarm app's own screen, or ask it what is set (the answer comes back signed and is shown on the card). Neither changes any alarm. */
 function launchControl(url) {
@@ -2603,10 +2610,12 @@ render();
   if (qp.has('opencheck')) setTimeout(() => { const el = document.getElementById('dayCheckDetails'); if (el) (el.closest('.card') || el).scrollIntoView({ block: 'start' }); }, 300);
   if (qp.has('demo') || qp.has('opencheck')) render(); }
 lockCheckSupport();
-refreshMadridWeather();
+// Coming back from the alarm app reloads this page. If the day's data is only minutes old, do not fetch it all again.
+const quickReturn = alarmReturn && !!S.cache[viewDate] && Date.now() - S.cache[viewDate].at < 10 * 60 * 1000;
+if (!quickReturn) refreshMadridWeather();
 SharedBackup.auto('myday', () => (Object.keys(S.reviews).length || Object.keys(S.sports.plans).length ? backupObject(!!S.settings.backupHoldings) : null));
-loadIntake(30);
-if (connected()) {
+if (!quickReturn) loadIntake(30);
+if (connected() && !quickReturn) {
   loadDay(viewDate); loadInbox(); loadPrices();
   if (!Object.keys(S.health).length) syncHealth(30); else if (Date.now() - S.healthAt > 30 * 60 * 1000) syncHealth(7);
 }
