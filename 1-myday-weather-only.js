@@ -1,6 +1,6 @@
 
 'use strict';
-const BUILD = '2026-12-16.intake.2';
+const BUILD = '2026-12-17.review.1';
 const STORE_KEY = 'myday.v1';
 const MEETINGS_DB_URL = 'https://www.notion.so/6311b06337a4468bb661111f32c063b2';
 const TASKS_DB_URL = 'https://www.notion.so/2e2e528fadf88195bcedf39c537ae294';
@@ -1216,7 +1216,7 @@ function dateBar(date, prevAct, nextAct) {
 function factsHtml(date) {
   const c = S.cache[date], done = (S.tasks && S.tasks.doneOn[date]) || [], h = S.health[date] || {};
   const timed = c ? c.events.filter(e => !e.allDay && !calHidden(e.calendar)) : [];
-  const hb = [h.steps != null && `${fmt(h.steps)} steps`, h.sleepMinutes != null && `slept ${dur(h.sleepMinutes)} the night before`, h.caloriesOut != null && `${fmt(h.caloriesOut)} kcal burned`, h.restingHr != null && `resting HR ${Math.round(h.restingHr)}`].filter(Boolean);
+  const hb = [h.steps != null && `${fmt(h.steps)} steps`, h.sleepMinutes != null && `slept ${dur(h.sleepMinutes)} the night before`, h.restingHr != null && `resting HR ${Math.round(h.restingHr)}`].filter(Boolean);
   if (!timed.length && !done.length && !hb.length) return '';
   return `<div class="card facts"><h3>What the day looked like</h3>
     ${timed.length ? `<div class="muted" style="font-size:13px">Meetings</div><ul>${timed.map(e => `<li>${timeStr(e.start)} ${esc(e.title)}</li>`).join('')}</ul>` : ''}
@@ -1229,9 +1229,25 @@ function suppCardHtml(date) {
   return `<details class="card supps" id="suppDetails" ${suppOpen ? 'open' : ''}><summary class="suppsum"><span class="suppt"><b>Supplements</b> <span class="muted num">${got}/${list.length}${st >= 2 ? ` · 🔥 ${st}` : ''}</span></span><button class="btn suppall" data-supp-all="${all ? 'clear' : 'all'}">${all ? 'Clear all' : 'Took all'}</button><i class="layout-chevron">⌄</i></summary>
     <div class="chips suppbody">${list.map(t => `<button class="chip sup ${suppsTaken(r).includes(t) ? 'on' : ''}" data-supp="${esc(t)}" aria-pressed="${suppsTaken(r).includes(t)}">${esc(t)}</button>`).join('')}</div></details>`;
 }
+function reviewCaloriesHtml(date) {
+  const intake = (S.intake || {})[date], burn = (S.health[date] || {}).caloriesOut;
+  const hasIntake = intake && !intake.empty && Number.isFinite(intake.kcal) && intake.kcal >= 0;
+  const hasBurn = Number.isFinite(burn) && burn >= 0;
+  const estimate = hasIntake && intake.hasEstimate;
+  const intakeText = hasIntake ? `${estimate ? '≈' : ''}${fmt(intake.kcal)}` : intake?.empty ? 'No entries' : 'Not available';
+  return `<section class="card" id="reviewCalories" aria-label="Calories for the selected day">
+    <h3>Calories${date === today() ? ' so far' : ''}</h3>
+    <div class="vit num" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:8px 0 0">
+      <div><b>${intakeText}</b><span>${hasIntake ? 'kcal eaten' : 'Eaten'}</span></div>
+      <div><b>${hasBurn ? fmt(burn) : 'Not available'}</b><span>${hasBurn ? 'kcal burned' : 'Burned'}</span></div>
+    </div>
+    ${estimate ? '<p class="muted" style="font-size:12px;margin:8px 0 0">Eaten includes estimates.</p>' : ''}
+  </section>`;
+}
 function reviewHtml() {
   const r = S.reviews[reviewDate] || {}, tags = [...BASE_TAGS, ...S.tags];
   return `${dateBar(reviewDate, 'rprev', 'rnext')}<div class="stack">
+    ${reviewCaloriesHtml(reviewDate)}
     <div class="card layout-review-core"><h3>How was the day?</h3>
       <div class="moods">${MOODS.map(([e, l], i) => `<button data-mood="${i + 1}" class="${r.mood === i + 1 ? 'on' : ''}" aria-label="${l}">${e}<small>${l}</small></button>`).join('')}</div>
       <span class="lbl2">Energy</span>
