@@ -1,6 +1,6 @@
 
 'use strict';
-const BUILD = '2026-12-17.alarm.2';
+const BUILD = '2026-12-17.alarm.3';
 const STORE_KEY = 'myday.v1';
 const MEETINGS_DB_URL = 'https://www.notion.so/6311b06337a4468bb661111f32c063b2';
 const TASKS_DB_URL = 'https://www.notion.so/2e2e528fadf88195bcedf39c537ae294';
@@ -983,6 +983,19 @@ let wakeBusy = false, wakeNote = null; // session only: a launch in progress / t
   history.replaceState(null, '', location.pathname + location.search);
   setTimeout(() => toast('Paired with MyDay Alarm. Wake-up taps now set the alarm directly.'), 600);
 })();
+// The alarm app answers a direct set (and "Check") by opening MyDay with a signed #alarm=... address. Only a fresh answer signed with this phone's key is believed.
+(function () {
+  if (typeof AlarmLink === 'undefined') return;
+  const cb = AlarmLink.readCallbackFragment(location.hash);
+  if (cb === null) return;
+  history.replaceState(null, '', location.pathname + location.search);
+  AlarmLink.verifyCallback(cb, S.settings.alarmKey, Date.now()).then(ok => {
+    if (!ok) return;
+    const prev = S.settings.alarmLast && S.settings.alarmLast.via === 'companion' ? S.settings.alarmLast : {};
+    S.settings.alarmLast = Object.assign({}, prev, { via: 'companion', direct: true, status: cb.state, trigger: cb.trigger, checkedAt: cb.at, at: prev.at || cb.at });
+    wakeOpen = true; wakeNote = null; save(); render();
+  });
+})();
 const isPaired = () => typeof AlarmLink !== 'undefined' && AlarmLink.isValidKey(S.settings.alarmKey);
 // Chrome comes back here (instead of the Play Store) when the alarm app is missing or disabled.
 (function () {
@@ -998,11 +1011,30 @@ function wakeCardHtml() {
   const last = S.settings.alarmLast;
   if (!wakeOpen) return `<div class="card layout-checkin"><div class="ckrow one cardhead"><div><b class="ckh">Wake up</b></div><button class="layout-log" data-act="wake-toggle">Set alarm</button></div></div>`;
   const when = last ? esc(new Date(last.at).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })) : '';
-  const lastHtml = !last ? '' : `<div style="margin:10px 0 0"><div style="font-weight:600;font-size:15px">${last.direct ? 'Sent' : 'Opened alarm app with'} ${esc(last.time)}${last.direct ? ' to your alarm app' : ''}</div><div class="muted" style="font-size:12px;margin-top:1px">${when} · ${last.direct ? 'MyDay cannot see whether it is set. A notification from MyDay Alarm says what was set.' : 'MyDay cannot see whether it is set. Check in app.'}</div><div class="chips" style="margin:8px 0 0"><button class="chip" data-act="wake-open">Open alarm app</button></div></div>`;
+  const fmt = ms => esc(new Date(ms).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }));
+  const clock = ms => esc(new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+  const chips = `<div class="chips" style="margin:8px 0 0">${isPaired() ? '<button class="chip" data-act="wake-check">Check</button>' : ''}<button class="chip" data-act="wake-open">Open alarm app</button></div>`;
+  const confirmedHtml = !(last && last.status) ? '' : `<div style="margin:10px 0 0"><div style="font-weight:600;font-size:15px">${last.status === 'set' ? 'Alarm set for ' + fmt(last.trigger) : last.status === 'none' ? 'No wake-up is set' : 'Wake-up is paused'}</div><div class="muted" style="font-size:12px;margin-top:1px">${last.status === 'suspended' ? 'The alarm app needs a permission before it can ring. Open it to fix.' : 'Confirmed by MyDay Alarm at ' + clock(last.checkedAt) + '.'} If you change it in the alarm app, tap Check.</div>${chips}</div>`;
+  const lastHtml = last && last.status ? confirmedHtml : !last ? '' : `<div style="margin:10px 0 0"><div style="font-weight:600;font-size:15px">${last.direct ? 'Sent' : 'Opened alarm app with'} ${esc(last.time)}${last.direct ? ' to your alarm app' : ''}</div><div class="muted" style="font-size:12px;margin-top:1px">${when} · ${last.direct ? 'MyDay cannot see whether it is set. A notification from MyDay Alarm says what was set.' : 'MyDay cannot see whether it is set. Check in app.'}</div>${chips}</div>`;
   const noteHtml = !wakeNote ? '' : `<div role="alert" style="margin:10px 0 0;font-size:13px"><b>${wakeNote.why === 'android' ? 'The alarm app only opens on your Android phone.' : wakeNote.why === 'missing' ? 'The alarm app is not installed or is turned off, so nothing was set.' : 'Could not open the alarm app, so nothing was set.'}</b><div class="muted" style="margin-top:3px">${wakeNote.why === 'android' ? 'Open this page on the phone, or set the alarm in the Clock app.' : wakeNote.why === 'missing' ? `Install or enable “MyDay Alarm”, then try again. To wake up on time now, set ${esc(wakeNote.time)} in the Clock app.` : 'Open “MyDay Alarm” on your phone and tap Arm, or set the alarm in the Clock app. If it is not installed, install it first.'}</div>${wakeNote.why === 'android' ? '' : `<div class="chips" style="margin:8px 0 0"><button class="chip" data-act="wake-retry">Try again</button></div>`}</div>`;
   return `<div class="card layout-checkin"><div class="ckrow one cardhead"><div><b class="ckh">Wake up</b></div><button class="layout-log" data-act="wake-toggle">Hide</button></div>
     <div class="rdbox"><div class="muted" style="font-size:12px;margin:-4px 0 8px">${isPaired() ? 'paired: the alarm app sets it and sends you a notification' : 'opens your alarm app, where you confirm it'}</div><div class="chips" style="margin:0">${alarmTimes().map(t => `<button class="chip" data-wake="${esc(t)}">${esc(t)}</button>`).join('')}<button class="chip" data-act="wake-pick">Pick a time…</button></div>
     ${noteHtml}${lastHtml}</div></div>`;
+}
+/** Open the alarm app's own screen, or ask it what is set (the answer comes back signed and is shown on the card). Neither changes any alarm. */
+function launchControl(url) {
+  if (wakeBusy) return;
+  if (typeof AlarmLink === 'undefined') { toast('The alarm link did not load. Reload MyDay and try again.'); return; }
+  if (!AlarmLink.isAndroid(navigator.userAgent)) { toast('The alarm app only opens on your Android phone.'); return; }
+  wakeBusy = true;
+  AlarmLink.launch(url, { document, window, setTimeout, clearTimeout }, result => { wakeBusy = false; if (result === 'not-opened') toast('Could not reach the alarm app.'); });
+}
+const alarmFallback = () => AlarmLink.buildFallbackUrl((S.settings.alarmLast && AlarmLink.isValidTime(S.settings.alarmLast.time) && S.settings.alarmLast.time) || alarmTimes()[1], location.href);
+function openAlarmApp() { if (typeof AlarmLink !== 'undefined') launchControl(AlarmLink.buildOpenIntentUrl(alarmFallback())); else launchControl(''); }
+function checkAlarm() {
+  if (typeof AlarmLink === 'undefined' || !isPaired()) { openAlarmApp(); return; }
+  toast('Asking the alarm app…');
+  launchControl(AlarmLink.buildStatusIntentUrl(S.settings.alarmKey, alarmFallback()));
 }
 /** Hand the time to the native app and stop. MyDay never sets the alarm itself and never claims it is armed. */
 function openCompanion(time) {
@@ -1909,7 +1941,9 @@ async function act(a) {
   else if (a === 'wake-toggle') { wakeOpen = !wakeOpen; render(); }
   else if (a === 'wake-pick') openWakePicker();
   else if (a === 'alarm-unpair') { delete S.settings.alarmKey; save(); toast('Pairing forgotten. Wake-up taps ask in the alarm app again.'); render(); }
-  else if (a === 'wake-open' || a === 'wake-retry') { const t = (wakeNote && wakeNote.time) || (S.settings.alarmLast && S.settings.alarmLast.time); if (t) openCompanion(t); }
+  else if (a === 'wake-open') openAlarmApp();
+  else if (a === 'wake-check') checkAlarm();
+  else if (a === 'wake-retry') { const t = (wakeNote && wakeNote.time) || (S.settings.alarmLast && S.settings.alarmLast.time); if (t) openCompanion(t); }
   else if (a === 'alarm-save') { saveAlarmSettings(); toast('Saved'); }
   else if (a === 'save-conn') { saveConn(); toast('Saved'); loadIntake(); }
   else if (a === 'intake-refresh') loadIntake();

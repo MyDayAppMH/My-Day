@@ -9,7 +9,10 @@
  * export. It goes into the intent link but NEVER into the fallback URL, so it cannot end up in a page address.
  * No webhook URLs, tokens or other settings go into the link.
  *
- * MyDay cannot see whether an alarm is set. It says "Sent ... to the alarm app", never "Armed".
+ * MyDay cannot read the alarm app. After a direct set, and when you tap Check, the alarm app opens MyDay with a signed
+ * answer (#alarm=state.trigger.time.mac, HMAC keyed with the pairing key; the key is not in it). MyDay shows "set" only for
+ * an answer that verifies and is fresh. A change you make inside the alarm app later is seen only at the next Check.
+ * Without an answer MyDay says "Sent ... to the alarm app", never "Armed".
  */
 (function (root) {
   'use strict';
@@ -40,6 +43,47 @@
     if (typeof hash !== 'string' || hash.indexOf(PAIR_PREFIX) !== 0) return null;
     var k = hash.slice(PAIR_PREFIX.length);
     return isValidKey(k) ? k : null;
+  }
+
+  /** Link that only opens the alarm app's own screen. Changes nothing. */
+  function buildOpenIntentUrl(fallbackUrl) {
+    return 'intent://open#Intent;scheme=' + SCHEME + ';action=android.intent.action.VIEW;package=' + PACKAGE +
+      (fallbackUrl ? ';S.browser_fallback_url=' + encodeURIComponent(fallbackUrl) : '') + ';end';
+  }
+
+  /** Asks the alarm app "is a wake-up set?". Only a right key gets an answer, and the answer comes back to MyDay signed. */
+  function buildStatusIntentUrl(key, fallbackUrl) {
+    if (!isValidKey(key)) throw new Error('Invalid pairing key');
+    return 'intent://status?k=' + key + '#Intent;scheme=' + SCHEME + ';action=android.intent.action.VIEW;package=' + PACKAGE +
+      (fallbackUrl ? ';S.browser_fallback_url=' + encodeURIComponent(fallbackUrl) : '') + ';end';
+  }
+
+  /** The alarm app's answer, as it arrives in the page address: #alarm=<state>.<trigger ms>.<answered-at ms>.<mac>. */
+  var CALLBACK_RE = /^#alarm=(set|none|suspended)\.(\d{1,15})\.(\d{10,15})\.([0-9a-f]{32})$/;
+  function readCallbackFragment(hash) {
+    var m = typeof hash === 'string' ? CALLBACK_RE.exec(hash) : null;
+    return m ? { state: m[1], trigger: Number(m[2]), at: Number(m[3]), mac: m[4], message: m[1] + '.' + m[2] + '.' + m[3] } : null;
+  }
+
+  /** HMAC-SHA256 keyed with the pairing key (as text), first 16 bytes as hex: the same value the alarm app computes. */
+  function macHex(key, message, cryptoApi) {
+    var c = cryptoApi || (typeof crypto !== 'undefined' ? crypto : null);
+    if (!c || !c.subtle) return Promise.reject(new Error('no crypto'));
+    var enc = new TextEncoder();
+    return c.subtle.importKey('raw', enc.encode(key), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+      .then(function (k) { return c.subtle.sign('HMAC', k, enc.encode(message)); })
+      .then(function (sig) { return Array.prototype.map.call(new Uint8Array(sig).slice(0, 16), function (b) { return (b < 16 ? '0' : '') + b.toString(16); }).join(''); });
+  }
+
+  /** Resolves true only for an answer signed with this phone's key and made a moment ago (not an old or forged address). */
+  function verifyCallback(cb, key, nowMs, cryptoApi) {
+    if (!cb || !isValidKey(key)) return Promise.resolve(false);
+    if (cb.at > nowMs + 5 * 60 * 1000 || cb.at < nowMs - 10 * 60 * 1000) return Promise.resolve(false);
+    return macHex(key, cb.message, cryptoApi).then(function (mac) {
+      var diff = mac.length ^ cb.mac.length;
+      for (var i = 0; i < mac.length; i++) diff |= mac.charCodeAt(i) ^ cb.mac.charCodeAt(i);
+      return diff === 0;
+    }, function () { return false; });
   }
 
   /** Chrome intent link; same shape the app already uses for Pocket CRM. The fallback is MyDay's own page.
@@ -115,7 +159,7 @@
     }
   }
 
-  var api = { PACKAGE: PACKAGE, SCHEME: SCHEME, HOST: HOST, DETECT_MS: DETECT_MS, isValidTime: isValidTime, buildIntentUrl: buildIntentUrl, buildFallbackUrl: buildFallbackUrl, readMissingReturn: readMissingReturn, dropLegacySettings: dropLegacySettings, isValidKey: isValidKey, readPairFragment: readPairFragment, MISSING_PARAM: MISSING_PARAM, isAndroid: isAndroid, launch: launch };
+  var api = { PACKAGE: PACKAGE, SCHEME: SCHEME, HOST: HOST, DETECT_MS: DETECT_MS, isValidTime: isValidTime, buildIntentUrl: buildIntentUrl, buildFallbackUrl: buildFallbackUrl, readMissingReturn: readMissingReturn, dropLegacySettings: dropLegacySettings, isValidKey: isValidKey, readPairFragment: readPairFragment, buildOpenIntentUrl: buildOpenIntentUrl, buildStatusIntentUrl: buildStatusIntentUrl, readCallbackFragment: readCallbackFragment, macHex: macHex, verifyCallback: verifyCallback, MISSING_PARAM: MISSING_PARAM, isAndroid: isAndroid, launch: launch };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.AlarmLink = api;
 })(typeof self !== 'undefined' ? self : this);

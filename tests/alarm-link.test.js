@@ -202,3 +202,63 @@ test('pairing wiring in the app: key saved from the fragment, stripped from the 
   assert.ok(calls.length >= 1 && calls.every(c => !/key/i.test(c)), 'the fallback is built without the key');
   assert.equal(/console\.(log|info|warn|error)\([^)]*alarmKey/.test(src), false, 'the key is never logged');
 });
+
+// ---- signed answer from the alarm app, Open and Check ----
+// Vectors computed with Python hmac/hashlib; the Android unit tests use the same two.
+const NOW = 1797570000000;
+const SET_MAC = 'c7438bb60bb49ce398564a804582ac80', NONE_MAC = '5c5fdffae8f9409d782d9de31b880cba';
+
+test('macHex matches the independent HMAC vectors', async () => {
+  assert.equal(await L.macHex(KEY, 'set.1797573600000.1797570000000'), SET_MAC);
+  assert.equal(await L.macHex(KEY, 'none.0.1797570000000'), NONE_MAC);
+});
+
+test('the answer address is read strictly', () => {
+  const ok = L.readCallbackFragment('#alarm=set.1797573600000.1797570000000.' + SET_MAC);
+  assert.deepEqual([ok.state, ok.trigger, ok.at, ok.mac], ['set', 1797573600000, 1797570000000, SET_MAC]);
+  assert.equal(L.readCallbackFragment('#alarm=none.0.1797570000000.' + NONE_MAC).state, 'none');
+  for (const h of ['', '#alarm=', '#alarm=set.1.2.' + SET_MAC, '#alarm=armed.1797573600000.1797570000000.' + SET_MAC, '#alarm=set.1797573600000.1797570000000.' + SET_MAC.toUpperCase(),
+    '#alarm=set.1797573600000.1797570000000.' + SET_MAC + '0', '#alarm=set.1797573600000.1797570000000.' + SET_MAC.slice(1), ' #alarm=set.1797573600000.1797570000000.' + SET_MAC,
+    '#alarm=set.1797573600000.1797570000000.' + SET_MAC + '&x=1', '#pair=' + KEY, null, undefined, 5])
+    assert.equal(L.readCallbackFragment(h), null, String(h));
+});
+
+test('only a fresh answer signed with this phone\'s key is believed', async () => {
+  const good = L.readCallbackFragment('#alarm=set.1797573600000.1797570000000.' + SET_MAC);
+  assert.equal(await L.verifyCallback(good, KEY, NOW), true);
+  assert.equal(await L.verifyCallback(good, KEY, NOW + 9 * 60 * 1000), true, 'a few minutes later is fine');
+  assert.equal(await L.verifyCallback(good, KEY, NOW + 11 * 60 * 1000), false, 'an old address is not believed');
+  assert.equal(await L.verifyCallback(good, KEY, NOW - 6 * 60 * 1000), false, 'an answer from the future is not believed');
+  assert.equal(await L.verifyCallback(good, '11112233445566778899aabbccddeeff', NOW), false, 'another key');
+  assert.equal(await L.verifyCallback(good, null, NOW), false, 'not paired');
+  assert.equal(await L.verifyCallback(null, KEY, NOW), false);
+  // forged: right shape, changed trigger time or state, or someone else's mac
+  for (const h of ['#alarm=set.1797577200000.1797570000000.' + SET_MAC, '#alarm=none.1797573600000.1797570000000.' + SET_MAC, '#alarm=set.1797573600000.1797570000000.' + NONE_MAC,
+    '#alarm=set.1797573600000.1797570000001.' + SET_MAC])
+    assert.equal(await L.verifyCallback(L.readCallbackFragment(h), KEY, NOW), false, h);
+});
+
+test('Open and Status links: Open carries nothing, Status only the key, never in the fallback', () => {
+  const fb = L.buildFallbackUrl('07:30', 'https://mydayappmh.github.io/My-Day/');
+  const open = L.buildOpenIntentUrl(fb);
+  assert.ok(open.startsWith('intent://open#Intent;scheme=mydayalarm;action=android.intent.action.VIEW;package=com.mydaycompanion.alarm;'));
+  assert.equal(/[?&]|k=|key/i.test(open.split('S.browser_fallback_url')[0]), false, 'no parameters in the Open link');
+  const st = L.buildStatusIntentUrl(KEY, fb);
+  assert.ok(st.startsWith('intent://status?k=' + KEY + '#Intent;'));
+  assert.equal(st.split(KEY).length - 1, 1);
+  assert.equal(decodeURIComponent(st.split('S.browser_fallback_url=')[1]).includes(KEY), false);
+  assert.throws(() => L.buildStatusIntentUrl('nope', fb));
+  assert.throws(() => L.buildStatusIntentUrl(null, fb));
+});
+
+test('wiring: "Open alarm app" only opens the app; the card shows an answer only after verification', () => {
+  const fs = require('node:fs');
+  const src = fs.readFileSync(require('node:path').join(__dirname, '..', '1-myday-weather-only.js'), 'utf8');
+  assert.match(src, /a === 'wake-open'\) openAlarmApp\(\)/, 'Open must not send a time');
+  assert.match(src, /a === 'wake-check'\) checkAlarm\(\)/);
+  const block = src.slice(src.indexOf('readCallbackFragment(location.hash)'), src.indexOf('const isPaired'));
+  assert.match(block, /verifyCallback\(cb, S\.settings\.alarmKey, Date\.now\(\)\)\.then\(ok => \{\s*if \(!ok\) return;/, 'nothing is stored unless the answer verifies');
+  assert.match(block, /replaceState/, 'the answer is removed from the address');
+  const openFn = src.slice(src.indexOf('function openAlarmApp'), src.indexOf('function checkAlarm'));
+  assert.equal(/buildIntentUrl|alarmKey/.test(openFn), false, 'Open sends neither a time nor the key');
+});
