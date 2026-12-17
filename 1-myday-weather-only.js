@@ -1,6 +1,6 @@
 
 'use strict';
-const BUILD = '2026-12-17.alarm.4';
+const BUILD = '2026-12-17.alarm.5';
 const STORE_KEY = 'myday.v1';
 const MEETINGS_DB_URL = 'https://www.notion.so/6311b06337a4468bb661111f32c063b2';
 const TASKS_DB_URL = 'https://www.notion.so/2e2e528fadf88195bcedf39c537ae294';
@@ -622,6 +622,7 @@ const LAYOUT_STYLES = `<style>
 .qaprev{margin-top:12px;padding:12px 14px}.qaprev .seg{margin-bottom:10px}.qat{font-size:17px;font-weight:600;overflow-wrap:anywhere}.qaw{margin-top:4px;font-size:14px}
 .lockbox{text-align:center;padding:30px 18px}.lockbox .big{font-size:38px}
 </style>`;
+let wakeCancelArmed = null; // the alarm whose Cancel was tapped once: a second tap within 5 s cancels it
 let wakeOpen = false, suppOpen = false, trayAll = false, dayCheckOpen = false, reviewDetailsOpen = false;
 let refreshRenderPending = false;
 function renderAfterRefresh() {
@@ -987,14 +988,16 @@ let wakeBusy = false, wakeNote = null; // session only: a launch in progress / t
 let alarmReturn = false; // true when this page load is the alarm app answering: keep the view steady instead of reloading everything
 (function () {
   if (typeof AlarmLink === 'undefined') return;
-  const cb = AlarmLink.readCallbackFragment(location.hash);
+  const cb = AlarmLink.readAlarmsFragment(location.hash) || AlarmLink.readCallbackFragment(location.hash);
   if (cb === null) return;
   alarmReturn = true;
   history.replaceState(null, '', location.pathname + location.search);
   AlarmLink.verifyCallback(cb, S.settings.alarmKey, Date.now()).then(ok => {
     if (!ok) return;
     const prev = S.settings.alarmLast && S.settings.alarmLast.via === 'companion' ? S.settings.alarmLast : {};
-    S.settings.alarmLast = Object.assign({}, prev, { via: 'companion', direct: true, status: cb.state, trigger: cb.trigger, checkedAt: cb.at, at: prev.at || cb.at });
+    S.settings.alarmLast = cb.items
+      ? Object.assign({}, prev, { via: 'companion', direct: true, alarms: cb.items, status: undefined, trigger: undefined, checkedAt: cb.at, at: prev.at || cb.at })
+      : Object.assign({}, prev, { via: 'companion', direct: true, alarms: undefined, status: cb.state, trigger: cb.trigger, checkedAt: cb.at, at: prev.at || cb.at });
     wakeOpen = true; wakeNote = null; save(); render(); showWakeCard();
   });
 })();
@@ -1016,8 +1019,11 @@ function wakeCardHtml() {
   const fmt = ms => esc(new Date(ms).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }));
   const clock = ms => esc(new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
   const chips = `<div class="chips" style="margin:8px 0 0">${isPaired() ? '<button class="chip" data-act="wake-check">Check</button>' : ''}<button class="chip" data-act="wake-open">Open alarm app</button></div>`;
+  const kindName = { w: 'Wake-up', t: 'Tennis', o: 'Other alarm' };
+  const rows = last && last.alarms ? last.alarms.filter(x => x.trigger > Date.now()) : [];
+  const listHtml = !(last && last.alarms) ? '' : `<div style="margin:10px 0 0"><div style="font-weight:600;font-size:15px">${rows.length ? 'Alarms set' : 'No alarms are set'}</div>${rows.map(x => `<div style="display:flex;align-items:center;gap:8px;margin:6px 0"><div style="flex:1;min-width:0"><b>${kindName[x.kind] || 'Alarm'}</b> · ${fmt(x.trigger)}${x.paused ? ' <span class="muted">(paused: the alarm app needs a permission)</span>' : ''}</div><button class="chip" data-wake-cancel="${x.trigger}">${wakeCancelArmed === x.trigger ? 'Tap again to cancel' : 'Cancel'}</button></div>`).join('')}<div class="muted" style="font-size:12px;margin-top:2px">Confirmed by MyDay Alarm at ${clock(last.checkedAt)}. If you change something in the alarm app, tap Check.</div>${chips}</div>`;
   const confirmedHtml = !(last && last.status) ? '' : `<div style="margin:10px 0 0"><div style="font-weight:600;font-size:15px">${last.status === 'set' ? 'Alarm set for ' + fmt(last.trigger) : last.status === 'none' ? 'No wake-up is set' : 'Wake-up is paused'}</div><div class="muted" style="font-size:12px;margin-top:1px">${last.status === 'suspended' ? 'The alarm app needs a permission before it can ring. Open it to fix.' : 'Confirmed by MyDay Alarm at ' + clock(last.checkedAt) + '.'} If you change it in the alarm app, tap Check.</div>${chips}</div>`;
-  const lastHtml = last && last.status ? confirmedHtml : !last ? '' : `<div style="margin:10px 0 0"><div style="font-weight:600;font-size:15px">${last.direct ? 'Sent' : 'Opened alarm app with'} ${esc(last.time)}${last.direct ? ' to your alarm app' : ''}</div><div class="muted" style="font-size:12px;margin-top:1px">${when} · ${last.direct ? 'MyDay cannot see whether it is set. A notification from MyDay Alarm says what was set.' : 'MyDay cannot see whether it is set. Check in app.'}</div>${chips}</div>`;
+  const lastHtml = last && last.alarms ? listHtml : last && last.status ? confirmedHtml : !last ? '' : `<div style="margin:10px 0 0"><div style="font-weight:600;font-size:15px">${last.direct ? 'Sent' : 'Opened alarm app with'} ${esc(last.time)}${last.direct ? ' to your alarm app' : ''}</div><div class="muted" style="font-size:12px;margin-top:1px">${when} · ${last.direct ? 'MyDay cannot see whether it is set. A notification from MyDay Alarm says what was set.' : 'MyDay cannot see whether it is set. Check in app.'}</div>${chips}</div>`;
   const noteHtml = !wakeNote ? '' : `<div role="alert" style="margin:10px 0 0;font-size:13px"><b>${wakeNote.why === 'android' ? 'The alarm app only opens on your Android phone.' : wakeNote.why === 'missing' ? 'The alarm app is not installed or is turned off, so nothing was set.' : 'Could not open the alarm app, so nothing was set.'}</b><div class="muted" style="margin-top:3px">${wakeNote.why === 'android' ? 'Open this page on the phone, or set the alarm in the Clock app.' : wakeNote.why === 'missing' ? `Install or enable “MyDay Alarm”, then try again. To wake up on time now, set ${esc(wakeNote.time)} in the Clock app.` : 'Open “MyDay Alarm” on your phone and tap Arm, or set the alarm in the Clock app. If it is not installed, install it first.'}</div>${wakeNote.why === 'android' ? '' : `<div class="chips" style="margin:8px 0 0"><button class="chip" data-act="wake-retry">Try again</button></div>`}</div>`;
   return `<div class="card layout-checkin" id="wakeCard"><div class="ckrow one cardhead"><div><b class="ckh">Wake up</b></div><button class="layout-log" data-act="wake-toggle">Hide</button></div>
     <div class="rdbox"><div class="muted" style="font-size:12px;margin:-4px 0 8px">${isPaired() ? 'paired: the alarm app sets it and sends you a notification' : 'opens your alarm app, where you confirm it'}</div><div class="chips" style="margin:0">${alarmTimes().map(t => `<button class="chip" data-wake="${esc(t)}">${esc(t)}</button>`).join('')}<button class="chip" data-act="wake-pick">Pick a time…</button></div>
@@ -1038,6 +1044,19 @@ function launchControl(url) {
 }
 const alarmFallback = () => AlarmLink.buildFallbackUrl((S.settings.alarmLast && AlarmLink.isValidTime(S.settings.alarmLast.time) && S.settings.alarmLast.time) || alarmTimes()[1], location.href);
 function openAlarmApp() { if (typeof AlarmLink !== 'undefined') launchControl(AlarmLink.buildOpenIntentUrl(alarmFallback())); else launchControl(''); }
+function cancelAlarm(trigger) {
+  if (typeof AlarmLink === 'undefined' || !isPaired()) { openAlarmApp(); return; }
+  toast('Cancelling\u2026');
+  launchControl(AlarmLink.buildCancelIntentUrl(S.settings.alarmKey, trigger, alarmFallback()));
+}
+document.addEventListener('click', ev => {
+  const b = ev.target.closest && ev.target.closest('[data-wake-cancel]');
+  if (!b) return;
+  const t = Number(b.dataset.wakeCancel);
+  if (wakeCancelArmed === t) { wakeCancelArmed = null; render(); cancelAlarm(t); return; }
+  wakeCancelArmed = t; render();
+  setTimeout(() => { if (wakeCancelArmed === t) { wakeCancelArmed = null; if (!$('overlay').innerHTML) render(); } }, 5000);
+});
 function checkAlarm() {
   if (typeof AlarmLink === 'undefined' || !isPaired()) { openAlarmApp(); return; }
   toast('Asking the alarm app…');

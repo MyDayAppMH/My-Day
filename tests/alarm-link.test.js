@@ -259,7 +259,7 @@ test('wiring: "Open alarm app" only opens the app; the card shows an answer only
   const block = src.slice(src.indexOf('readCallbackFragment(location.hash)'), src.indexOf('const isPaired'));
   assert.match(block, /verifyCallback\(cb, S\.settings\.alarmKey, Date\.now\(\)\)\.then\(ok => \{\s*if \(!ok\) return;/, 'nothing is stored unless the answer verifies');
   assert.match(block, /replaceState/, 'the answer is removed from the address');
-  const openFn = src.slice(src.indexOf('function openAlarmApp'), src.indexOf('function checkAlarm'));
+  const openFn = src.slice(src.indexOf('function openAlarmApp'), src.indexOf('function cancelAlarm'));
   assert.equal(/buildIntentUrl|alarmKey/.test(openFn), false, 'Open sends neither a time nor the key');
 });
 
@@ -276,4 +276,66 @@ test('wiring: an alarm answer keeps the view steady (scroll to the card, no refe
   assert.match(src, /id="wakeCard"/);
   const normalBoot = src.slice(src.indexOf('const quickReturn'), src.indexOf("document.addEventListener('visibilitychange', () => {\n  if (document.visibilityState !== 'visible') return;"));
   assert.equal((normalBoot.match(/quickReturn/g) || []).length >= 4, true);
+});
+
+// ---- list of set alarms, and cancelling from MyDay ----
+// Vectors computed with Python hmac/hashlib; the Android unit tests use the same three.
+const AL_MAC = '0a93b709cdd98ba3d558e78f5ee5d774', AL_NONE = '97e1f799214cf7e9558d1059809f930d', AL_PAUSED = '097a612e7464212034e2c4153e2ad0b9';
+const AL = '#alarms=1797570000000.w1797573600000_t1798966680000.' + AL_MAC;
+
+test('alarms reply: macHex matches the independent vectors', async () => {
+  assert.equal(await L.macHex(KEY, '1797570000000.w1797573600000_t1798966680000'), AL_MAC);
+  assert.equal(await L.macHex(KEY, '1797570000000.-'), AL_NONE);
+  assert.equal(await L.macHex(KEY, '1797570000000.W1797573600000_o1797570600000'), AL_PAUSED);
+});
+
+test('alarms reply is read strictly', () => {
+  const ok = L.readAlarmsFragment(AL);
+  assert.deepEqual(ok.items, [{ kind: 'w', paused: false, trigger: 1797573600000 }, { kind: 't', paused: false, trigger: 1798966680000 }]);
+  assert.equal(ok.at, 1797570000000);
+  assert.deepEqual(L.readAlarmsFragment('#alarms=1797570000000.-.' + AL_NONE).items, []);
+  const p = L.readAlarmsFragment('#alarms=1797570000000.W1797573600000_o1797570600000.' + AL_PAUSED).items;
+  assert.deepEqual(p.map(x => [x.kind, x.paused]), [['w', true], ['o', false]]);
+  const long = Array.from({ length: 21 }, (_, i) => 't' + (1797570000000 + i)).join('_');
+  for (const h of ['', '#alarms=', '#alarms=1797570000000..' + AL_MAC, '#alarms=1797570000000.x1797573600000.' + AL_MAC, '#alarms=1797570000000.w5.' + AL_MAC,
+    '#alarms=1797570000000.w1797573600000_.' + AL_MAC, '#alarms=1797570000000.w1797573600000__t1798966680000.' + AL_MAC, '#alarms=1797570000000.w1797573600000,t1798966680000.' + AL_MAC,
+    '#alarms=1797570000000.' + long + '.' + AL_MAC, AL.toUpperCase(), AL + '0', ' ' + AL, AL + '&x=1', null, undefined, 7])
+    assert.equal(L.readAlarmsFragment(h), null, String(h).slice(0, 60));
+});
+
+test('alarms reply: only a fresh answer signed with this key is believed; a changed list or time is not', async () => {
+  const good = L.readAlarmsFragment(AL), NOW = 1797570000000;
+  assert.equal(await L.verifyCallback(good, KEY, NOW), true);
+  assert.equal(await L.verifyCallback(good, KEY, NOW + 11 * 60 * 1000), false);
+  assert.equal(await L.verifyCallback(good, '11112233445566778899aabbccddeeff', NOW), false);
+  for (const h of ['#alarms=1797570000000.w1797577200000_t1798966680000.' + AL_MAC, '#alarms=1797570000000.w1797573600000.' + AL_MAC, '#alarms=1797570000000.w1797573600000_t1798966680000_t1798966680001.' + AL_MAC,
+    '#alarms=1797570000001.w1797573600000_t1798966680000.' + AL_MAC, '#alarms=1797570000000.-.' + AL_MAC, '#alarms=1797570000000.W1797573600000_t1798966680000.' + AL_MAC])
+    assert.equal(await L.verifyCallback(L.readAlarmsFragment(h), KEY, NOW), false, h);
+});
+
+test('cancel link: key and time only, key never in the fallback, bad input refused', () => {
+  const fb = L.buildFallbackUrl('07:30', 'https://mydayappmh.github.io/My-Day/');
+  const u = L.buildCancelIntentUrl(KEY, 1797573600000, fb);
+  assert.ok(u.startsWith('intent://cancel?k=' + KEY + '&t=1797573600000#Intent;scheme=mydayalarm;action=android.intent.action.VIEW;package=com.mydaycompanion.alarm;'));
+  assert.equal(u.split(KEY).length - 1, 1);
+  assert.equal(decodeURIComponent(u.split('S.browser_fallback_url=')[1]).includes(KEY), false);
+  for (const bad of ['abc', '5', '-1', '1797573600000;end', '1797573600000&k=x', 1.5, null, undefined, ''])
+    assert.throws(() => L.buildCancelIntentUrl(KEY, bad, fb), String(bad));
+  assert.throws(() => L.buildCancelIntentUrl('nope', 1797573600000, fb));
+  assert.throws(() => L.buildCancelIntentUrl(null, 1797573600000, fb));
+});
+
+test('wiring: Cancel needs two taps, only sends for a paired phone, and a verified list replaces the old status', () => {
+  const fs = require('node:fs');
+  const src = fs.readFileSync(require('node:path').join(__dirname, '..', '1-myday-weather-only.js'), 'utf8');
+  const h = src.slice(src.indexOf("closest('[data-wake-cancel]')"), src.indexOf('function checkAlarm'));
+  assert.match(h, /if \(wakeCancelArmed === t\) \{ wakeCancelArmed = null; render\(\); cancelAlarm\(t\); return; \}/, 'second tap cancels and resets the button');
+  assert.match(h, /wakeCancelArmed = t; render\(\)/, 'first tap only arms it');
+  assert.match(h, /5000/, 'the arm expires');
+  const c = src.slice(src.indexOf('function cancelAlarm'), src.indexOf("document.addEventListener('click', ev => {\n  const b = ev.target.closest && ev.target.closest('[data-wake-cancel]')"));
+  assert.match(c, /!isPaired\(\)\) \{ openAlarmApp\(\); return; \}/, 'unpaired never sends a cancel');
+  const block = src.slice(src.indexOf('readAlarmsFragment(location.hash)'), src.indexOf('const isPaired'));
+  assert.match(block, /verifyCallback\(cb, S\.settings\.alarmKey, Date\.now\(\)\)\.then\(ok => \{\s*if \(!ok\) return;/);
+  assert.match(block, /alarms: cb\.items/);
+  assert.match(src, /x\.trigger > Date\.now\(\)/, 'an alarm that already rang is not offered for cancelling');
 });

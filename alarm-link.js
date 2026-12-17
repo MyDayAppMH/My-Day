@@ -65,6 +65,26 @@
     return m ? { state: m[1], trigger: Number(m[2]), at: Number(m[3]), mac: m[4], message: m[1] + '.' + m[2] + '.' + m[3] } : null;
   }
 
+  /** Cancel the one upcoming alarm that rings at [triggerMs]. Same key rule as everything else; it can only cancel. */
+  function buildCancelIntentUrl(key, triggerMs, fallbackUrl) {
+    if (!isValidKey(key)) throw new Error('Invalid pairing key');
+    if (!/^[0-9]{10,15}$/.test(String(triggerMs))) throw new Error('Invalid alarm time');
+    return 'intent://cancel?k=' + key + '&t=' + triggerMs + '#Intent;scheme=' + SCHEME + ';action=android.intent.action.VIEW;package=' + PACKAGE +
+      (fallbackUrl ? ';S.browser_fallback_url=' + encodeURIComponent(fallbackUrl) : '') + ';end';
+  }
+
+  /** The alarm app's list of every upcoming alarm: #alarms=<answered-at ms>.<list>.<mac>. list = "-" or kind letter + trigger ms joined by "_" (w wake-up, t tennis, o other; capital = paused). */
+  var ALARMS_RE = /^#alarms=(\d{10,15})\.(-|[wtoWTO]\d{10,15}(?:_[wtoWTO]\d{10,15}){0,19})\.([0-9a-f]{32})$/;
+  function readAlarmsFragment(hash) {
+    var m = typeof hash === 'string' ? ALARMS_RE.exec(hash) : null;
+    if (!m) return null;
+    var items = m[2] === '-' ? [] : m[2].split('_').map(function (s) {
+      var k = s.charAt(0);
+      return { kind: k.toLowerCase(), paused: k !== k.toLowerCase(), trigger: Number(s.slice(1)) };
+    });
+    return { items: items, at: Number(m[1]), mac: m[3], message: m[1] + '.' + m[2] };
+  }
+
   /** HMAC-SHA256 keyed with the pairing key (as text), first 16 bytes as hex: the same value the alarm app computes. */
   function macHex(key, message, cryptoApi) {
     var c = cryptoApi || (typeof crypto !== 'undefined' ? crypto : null);
@@ -159,7 +179,7 @@
     }
   }
 
-  var api = { PACKAGE: PACKAGE, SCHEME: SCHEME, HOST: HOST, DETECT_MS: DETECT_MS, isValidTime: isValidTime, buildIntentUrl: buildIntentUrl, buildFallbackUrl: buildFallbackUrl, readMissingReturn: readMissingReturn, dropLegacySettings: dropLegacySettings, isValidKey: isValidKey, readPairFragment: readPairFragment, buildOpenIntentUrl: buildOpenIntentUrl, buildStatusIntentUrl: buildStatusIntentUrl, readCallbackFragment: readCallbackFragment, macHex: macHex, verifyCallback: verifyCallback, MISSING_PARAM: MISSING_PARAM, isAndroid: isAndroid, launch: launch };
+  var api = { PACKAGE: PACKAGE, SCHEME: SCHEME, HOST: HOST, DETECT_MS: DETECT_MS, isValidTime: isValidTime, buildIntentUrl: buildIntentUrl, buildFallbackUrl: buildFallbackUrl, readMissingReturn: readMissingReturn, dropLegacySettings: dropLegacySettings, isValidKey: isValidKey, readPairFragment: readPairFragment, buildOpenIntentUrl: buildOpenIntentUrl, buildCancelIntentUrl: buildCancelIntentUrl, readAlarmsFragment: readAlarmsFragment, buildStatusIntentUrl: buildStatusIntentUrl, readCallbackFragment: readCallbackFragment, macHex: macHex, verifyCallback: verifyCallback, MISSING_PARAM: MISSING_PARAM, isAndroid: isAndroid, launch: launch };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.AlarmLink = api;
 })(typeof self !== 'undefined' ? self : this);
