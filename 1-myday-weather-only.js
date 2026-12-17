@@ -1,6 +1,6 @@
 
 'use strict';
-const BUILD = '2026-12-17.review.1';
+const BUILD = '2026-12-17.alarm.1';
 const STORE_KEY = 'myday.v1';
 const MEETINGS_DB_URL = 'https://www.notion.so/6311b06337a4468bb661111f32c063b2';
 const TASKS_DB_URL = 'https://www.notion.so/2e2e528fadf88195bcedf39c537ae294';
@@ -105,7 +105,7 @@ function applySharedBlueMigration(settings) {
   return true;
 }
 function load() {
-  try { const o = JSON.parse(localStorage.getItem(STORE_KEY) || '{}'); const s = Object.assign(blank(), o); s.settings = Object.assign(blank().settings, o.settings); if (applySharedBlueMigration(s.settings)) setTimeout(save, 0); return s; }
+  try { const o = JSON.parse(localStorage.getItem(STORE_KEY) || '{}'); const s = Object.assign(blank(), o); s.settings = Object.assign(blank().settings, o.settings); const migrated = [applySharedBlueMigration(s.settings), typeof AlarmLink !== 'undefined' && AlarmLink.dropLegacySettings(s.settings)]; if (migrated.some(Boolean)) setTimeout(save, 0); return s; }
   catch { return blank(); }
 }
 function save() {
@@ -628,7 +628,7 @@ function renderAfterRefresh() {
   // A background redraw would remove the live field and dismiss the phone keyboard.
   const active = document.activeElement;
   const unsavedSettings = view === 'settings' && Object.entries({
-    baseUrl: S.settings.baseUrl, appKey: S.settings.appKey, intakeUrl: S.settings.intakeUrl, intakeKey: S.settings.intakeKey, alarmHook: S.settings.alarmWebhook || '',
+    baseUrl: S.settings.baseUrl, appKey: S.settings.appKey, intakeUrl: S.settings.intakeUrl, intakeKey: S.settings.intakeKey,
     alarmT0: alarmTimes()[0], alarmT1: alarmTimes()[1], alarmT2: alarmTimes()[2],
     sbUrl: SharedBackup.url(), sbTok: SharedBackup.token(), sbHold: !!S.settings.backupHoldings
   }).some(([id, saved]) => {
@@ -970,35 +970,52 @@ function dayCheckinHtml(d, needReview) {
   const today = `<div class="card layout-checkin"><div class="ctitle cardhead"><b class="ckh">Today so far</b> <span class="muted">· ${esc(rdDate(d))}</span></div><details class="layout-checkin" id="dayCheckDetails" ${dayCheckOpen ? 'open' : ''}><summary><span class="muted ckline">${line}</span><span class="layout-chevron">⌄</span><span class="ckbtns"><button class="ckbtn layout-water" data-cnt data-date="${d}" data-key="water" data-by="1" aria-label="Add a glass of water">+ 💧 Water</button>${drank(entry) && !locked ? `<button class="ckbtn layout-beer" data-cnt data-date="${d}" data-key="beer" data-by="1" aria-label="Add a beer">+ 🍺 Beer</button>` : ''}</span></summary><div class="layout-checkin-content">${r.pending ? readinessCard(d) : ''}${healthLine(d, false)}${ik && !ik.empty && ik.kcal != null ? `<div class="vit num" style="margin-top:10px"><div><b>${ik.hasEstimate ? '≈' : ''}${fmt(ik.kcal)}</b><span>${d === ymd(new Date()) ? 'kcal eaten so far' : 'kcal eaten'}${ik.updatedAt ? ' · ' + new Date(ik.updatedAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : ''}</span></div></div>` : ''}${ik && !ik.empty && ik.hasEstimate ? `<div class="estnote">Eaten includes photo estimates, so it can be off. <a href="https://caloriesin-n-out.github.io/Calorie-tracker/" target="_blank" rel="noopener">Check entries in Calorie Tracker ›</a></div>` : ''}${ik && !ik.empty && !ik.hasEstimate ? `<p class="health" style="margin-top:8px"><a href="https://caloriesin-n-out.github.io/Calorie-tracker/" target="_blank" rel="noopener">Check entries in Calorie Tracker ›</a></p>` : ''}<div class="track" style="margin-top:8px">${trackHtml(d, false, locked)}</div>${gSectionHtml(d)}</div></details></div>`;
   return review + gmiss + check + today;
 }
-/* ----- wake-up alarm: one tap sends the time to the automation app on your phone, which sets it in Sleep ----- */
+/* ----- wake-up alarm: one tap opens the MyDay Alarm app on this phone with the time; you confirm it there ----- */
 const ALARM_DEFAULT_TIMES = ['06:30', '07:00', '07:30'];
 const alarmTimes = () => (Array.isArray(S.settings.alarmTimes) && S.settings.alarmTimes.length === 3 ? S.settings.alarmTimes : ALARM_DEFAULT_TIMES);
-const alarmHook = () => (S.settings.alarmWebhook || '').trim();
+let wakeBusy = false, wakeNote = null; // session only: a launch in progress / the last launch failure
+// Chrome comes back here (instead of the Play Store) when the alarm app is missing or disabled.
+(function () {
+  if (typeof AlarmLink === 'undefined') return; // helper script not loaded (e.g. flaky network): the rest of the app must still work
+  const missing = AlarmLink.readMissingReturn(location.search);
+  if (missing === null && !new URLSearchParams(location.search).has(AlarmLink.MISSING_PARAM)) return;
+  const l = S.settings.alarmLast;
+  if (l && l.via === 'companion' && Date.now() - l.at < 30000) { delete S.settings.alarmLast; save(); } // the page-left signal fired as Chrome redirected; nothing was opened
+  if (missing !== null) { wakeOpen = true; wakeNote = { time: missing, why: 'missing' }; }
+  history.replaceState(null, '', location.pathname);
+})();
 function wakeCardHtml() {
   const last = S.settings.alarmLast;
   if (!wakeOpen) return `<div class="card layout-checkin"><div class="ckrow one cardhead"><div><b class="ckh">Wake up</b></div><button class="layout-log" data-act="wake-toggle">Set alarm</button></div></div>`;
+  const when = last ? esc(new Date(last.at).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' })) : '';
+  const lastHtml = !last ? '' : `<div style="margin:10px 0 0"><div style="font-weight:600;font-size:15px">Opened alarm app with ${esc(last.time)}</div><div class="muted" style="font-size:12px;margin-top:1px">${when} · MyDay cannot see whether it is set. Check in app.</div><div class="chips" style="margin:8px 0 0"><button class="chip" data-act="wake-open">Open alarm app</button></div></div>`;
+  const noteHtml = !wakeNote ? '' : `<div role="alert" style="margin:10px 0 0;font-size:13px"><b>${wakeNote.why === 'android' ? 'The alarm app only opens on your Android phone.' : wakeNote.why === 'missing' ? 'The alarm app is not installed or is turned off, so nothing was set.' : 'Could not open the alarm app, so nothing was set.'}</b><div class="muted" style="margin-top:3px">${wakeNote.why === 'android' ? 'Open this page on the phone, or set the alarm in the Clock app.' : wakeNote.why === 'missing' ? `Install or enable “MyDay Alarm”, then try again. To wake up on time now, set ${esc(wakeNote.time)} in the Clock app.` : 'Open “MyDay Alarm” on your phone and tap Arm, or set the alarm in the Clock app. If it is not installed, install it first.'}</div>${wakeNote.why === 'android' ? '' : `<div class="chips" style="margin:8px 0 0"><button class="chip" data-act="wake-retry">Try again</button></div>`}</div>`;
   return `<div class="card layout-checkin"><div class="ckrow one cardhead"><div><b class="ckh">Wake up</b></div><button class="layout-log" data-act="wake-toggle">Hide</button></div>
-    <div class="rdbox"><div class="muted" style="font-size:12px;margin:-4px 0 8px">sets it in your sleep app</div><div class="chips" style="margin:0">${alarmTimes().map(t => `<button class="chip" data-wake="${esc(t)}">${esc(t)}</button>`).join('')}<button class="chip" data-act="wake-pick">Pick a time\u2026</button></div>
-    ${alarmHook() ? '' : '<p class="muted" style="font-size:12px;margin:8px 0 0">One-time setup: paste your alarm webhook under More \u203a Settings \u203a Alarm.</p>'}
-    ${last ? `<div style="margin:10px 0 0"><div style="font-weight:600;font-size:15px">Requested ${esc(last.time)}</div><div class="muted" style="font-size:12px;margin-top:1px">received ${esc(new Date(last.at).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }))} \u00b7 check Sleep to confirm it is set</div></div>` : ''}</div></div>`;
+    <div class="rdbox"><div class="muted" style="font-size:12px;margin:-4px 0 8px">opens your alarm app, where you confirm it</div><div class="chips" style="margin:0">${alarmTimes().map(t => `<button class="chip" data-wake="${esc(t)}">${esc(t)}</button>`).join('')}<button class="chip" data-act="wake-pick">Pick a time…</button></div>
+    ${noteHtml}${lastHtml}</div></div>`;
 }
-async function sendWake(time) {
-  const base = alarmHook();
-  if (!/^https:\/\/trigger\.macrodroid\.com\/\S/.test(base)) { toast('Add your alarm webhook first (More \u203a Settings \u203a Alarm).'); return; }
-  const h = parseInt(time.slice(0, 2), 10), m = parseInt(time.slice(3, 5), 10);
-  const url = `${base}${base.includes('?') ? '&' : '?'}hour=${h}&minutes=${m}`;
-  let res = null;
-  try { res = await fetch(url, { cache: 'no-store' }); } catch (e) { toast('Could not send. Check your internet connection.'); return; }
-  if (!res.ok) { toast(res.status === 404 ? 'The webhook link was not recognised. Check it under More \u203a Settings \u203a Alarm.' : `The automation service answered with an error (${res.status}). Try again later.`); return; }
-  S.settings.alarmLast = { time, at: Date.now() }; save(); render();
-  toast(`Request for ${time} received by the automation service. Check Sleep to confirm the alarm is set.`);
+/** Hand the time to the native app and stop. MyDay never sets the alarm itself and never claims it is armed. */
+function openCompanion(time) {
+  if (wakeBusy) return; // duplicate taps while the first launch is still being detected
+  if (typeof AlarmLink === 'undefined') { toast('The alarm link did not load. Reload MyDay and try again, or set the alarm in the Clock app.'); return; }
+  if (!AlarmLink.isValidTime(time)) { toast('That is not a valid time.'); return; }
+  if (!AlarmLink.isAndroid(navigator.userAgent)) { wakeNote = { time, why: 'android' }; render(); return; }
+  wakeBusy = true; wakeNote = null;
+  AlarmLink.launch(AlarmLink.buildIntentUrl(time, AlarmLink.buildFallbackUrl(time, location.href)), { document, window, setTimeout, clearTimeout }, result => {
+    wakeBusy = false;
+    if (result === 'opened') {
+      S.settings.alarmLast = { time, at: Date.now(), via: 'companion' }; save();
+      toast(`Opened the alarm app with ${time}. Confirm it there.`);
+    } else wakeNote = { time, why: 'launch' };
+    render();
+  });
 }
 function openWakePicker() {
-  openSheet(`<h2>Wake up at</h2><p class="muted" style="margin:2px 0 8px">The time goes to the automation app on your phone, which sets the alarm in Sleep.</p>
+  openSheet(`<h2>Wake up at</h2><p class="muted" style="margin:2px 0 8px">The time opens your alarm app, where you confirm the date and time.</p>
     <input class="field" type="time" id="wakeTime" value="${esc(alarmTimes()[0])}">
     <div class="row" style="margin-top:14px"><button class="btn day" id="wakeGo">Set alarm</button><button class="btn" id="wakeNo">Cancel</button></div>`);
   $('wakeNo').onclick = closeSheet;
-  $('wakeGo').onclick = () => { const v = $('wakeTime').value; if (!/^\d{2}:\d{2}$/.test(v)) return; closeSheet(); sendWake(v); };
+  $('wakeGo').onclick = () => { const v = $('wakeTime').value; if (!/^\d{2}:\d{2}$/.test(v)) return; closeSheet(); openCompanion(v); };
 }
 /** The next meetings of today, so the day's shape is clear before the to-dos. */
 function nextUpHtml(d, timed) {
@@ -1508,9 +1525,8 @@ function settingsHtml() {
       <p class="muted" style="font-size:12px;margin:8px 0 0">Tap a calendar to show or hide it.</p></div></details>
     ${sharedSettingsHtml()}
     ${secOpenTag('alarm', 'Alarm')}
-      <p class="muted">One-tap wake-up times on the Day tab. ${infoHtml('alarm', 'MyDay sends the time as a web request to the automation app on your phone (for example MacroDroid), and that app sets the alarm in Sleep. Paste the app\u2019s webhook link below. MyDay cannot see whether the alarm fired, so check Sleep the first time.')}</p>
-      <label class="lbl2" for="alarmHook">Alarm webhook link</label>
-      <input class="field" style="margin-top:0" id="alarmHook" inputmode="url" autocapitalize="off" value="${esc(S.settings.alarmWebhook || '')}" placeholder="https://trigger.macrodroid.com/\u2026/myday-alarm">
+      <p class="muted">One-tap wake-up times on the Day tab. ${infoHtml('alarm', 'A tap opens the \u201cMyDay Alarm\u201d app on this phone with only the time. You confirm the date and time there, and it rings even offline. MyDay never sets or cancels an alarm itself and cannot see whether one is set, so it says \u201cOpened alarm app\u201d, never \u201carmed\u201d.')}</p>
+      <p class="muted" style="font-size:12px;margin:0 0 10px">Needs the MyDay Alarm app on your Android phone. If it is missing, MyDay says nothing was set and you can use the Clock app.</p>
       <span class="lbl2">Quick times on the Day tab</span>
       <div class="row" style="margin-top:0;flex-wrap:wrap">${[0, 1, 2].map(i => `<input class="field" style="width:96px;margin-top:0" type="time" id="alarmT${i}" value="${esc(alarmTimes()[i])}">`).join('')}</div>
       <div class="row" style="margin-top:12px"><button class="btn day" data-act="alarm-save">Save</button></div></div></details>
@@ -1801,7 +1817,7 @@ function bind(root) {
   root.querySelectorAll('[data-week-set]').forEach(b => b.onclick = () => { S.settings.weekDays = +b.dataset.weekSet; save(); render(); });
   root.querySelectorAll('[data-theme-set]').forEach(b => b.onclick = () => { S.settings.theme = b.dataset.themeSet; save(); applyTheme(); render(); });
   root.querySelectorAll('[data-act]').forEach(b => b.onclick = () => act(b.dataset.act));
-  root.querySelectorAll('[data-wake]').forEach(b => b.onclick = () => sendWake(b.dataset.wake));
+  root.querySelectorAll('[data-wake]').forEach(b => b.onclick = () => openCompanion(b.dataset.wake));
   root.querySelectorAll('[data-rdchk]').forEach(b => b.onclick = () => { const v = b.dataset.rdchk, n = ($('rdchkNote') ? $('rdchkNote').value : '').trim().slice(0, 300); if (!RDCHK[v]) return; rdDraft = null; rdOpen = false; patchDay(today(), { readinessCheck: { v, note: n, score: readiness(today()).score, at: Date.now() } }); render(); });
   const rdNote = $('rdchkNote'); if (rdNote) rdNote.oninput = () => { rdDraft = rdNote.value; };
   root.querySelectorAll('[data-gact]').forEach(b => b.onclick = () => gAct(b.dataset.gact, b.dataset.date, b.dataset.id));
@@ -1877,6 +1893,7 @@ async function act(a) {
   else if (a === 'clear-review') { if (confirm('Clear this day\'s review?')) { delete S.reviews[reviewDate]; save(); render(); } }
   else if (a === 'wake-toggle') { wakeOpen = !wakeOpen; render(); }
   else if (a === 'wake-pick') openWakePicker();
+  else if (a === 'wake-open' || a === 'wake-retry') { const t = (wakeNote && wakeNote.time) || (S.settings.alarmLast && S.settings.alarmLast.time); if (t) openCompanion(t); }
   else if (a === 'alarm-save') { saveAlarmSettings(); toast('Saved'); }
   else if (a === 'save-conn') { saveConn(); toast('Saved'); loadIntake(); }
   else if (a === 'intake-refresh') loadIntake();
@@ -1924,7 +1941,6 @@ async function act(a) {
   else if (a === 'force') forceRefresh();
 }
 function saveAlarmSettings() {
-  S.settings.alarmWebhook = ($('alarmHook') ? $('alarmHook').value : S.settings.alarmWebhook || '').trim();
   S.settings.alarmTimes = [0, 1, 2].map(i => { const el = $('alarmT' + i), v = el ? el.value.trim() : ''; return /^\d{2}:\d{2}$/.test(v) ? v : ALARM_DEFAULT_TIMES[i]; });
   save();
 }
@@ -2134,7 +2150,7 @@ const secIsOpen = id => !!(S.settings.secOpen || {})[id];
 const SECTIONS = [['connection', 'Connection'], ['display', 'Display'], ['calendars', 'Calendars'], ['shared', 'Shared tasks'], ['alarm', 'Alarm'], ['tags', 'Tags'], ['supps', 'Supplements'], ['dictation', 'Dictation'], ['lock', 'App lock'], ['backup', 'Backup'], ['data', 'Your data'], ['about', 'About']];
 function secSummary(id) {
   const ago = () => { const l = SharedBackup.lastOk(); return l ? SharedBackup.ago(new Date(l).toISOString()) : 'not yet'; };
-  return { connection: connected() ? 'Connected' : 'Not connected', display: S.settings.theme === 'light' ? 'Light' : S.settings.theme === 'auto' ? 'Match phone' : 'Dark', alarm: alarmHook() ? 'Set up' : 'Not set up', calendars: (() => { const n = calNames(); return n.length ? `${n.length - (S.settings.hiddenCals || []).filter(x => n.includes(x)).length} of ${n.length} shown` : ''; })(), tags: String(S.tags.length + SPORT_TAGS.length + BASE_TAGS.length), supps: String(suppList().length), dictation: (DICT_LANGS.find(x => x[0] === (S.settings.dictLang || '')) || DICT_LANGS[0])[1], lock: lockEnabled() ? 'On' : 'Off', backup: SharedBackup.configured() ? ago() : 'Not set up', data: '', about: BUILD }[id] || '';
+  return { connection: connected() ? 'Connected' : 'Not connected', display: S.settings.theme === 'light' ? 'Light' : S.settings.theme === 'auto' ? 'Match phone' : 'Dark', alarm: 'MyDay Alarm app', calendars: (() => { const n = calNames(); return n.length ? `${n.length - (S.settings.hiddenCals || []).filter(x => n.includes(x)).length} of ${n.length} shown` : ''; })(), tags: String(S.tags.length + SPORT_TAGS.length + BASE_TAGS.length), supps: String(suppList().length), dictation: (DICT_LANGS.find(x => x[0] === (S.settings.dictLang || '')) || DICT_LANGS[0])[1], lock: lockEnabled() ? 'On' : 'Off', backup: SharedBackup.configured() ? ago() : 'Not set up', data: '', about: BUILD }[id] || '';
 }
 const secOpenTag = (id, title) => `<details class="card setsec" id="sec-${id}" ${secIsOpen('sec-' + id) ? 'open' : ''}><summary><b>${title}</b><span class="muted">${esc(secSummary(id))}</span><i class="layout-chevron">⌄</i></summary><div class="secbody">`;
 

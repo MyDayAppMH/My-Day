@@ -1,7 +1,7 @@
 // Network-first: always try the live file, fall back to the last copy only when offline.
 // This keeps the installed app from getting stuck on an old build.
 const CACHE = 'myday-shell';
-const SHELL = ['./', './index.html', './manifest.webmanifest', './icon-192.png'];
+const SHELL = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './alarm-link.js'];
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL)).catch(() => {}));

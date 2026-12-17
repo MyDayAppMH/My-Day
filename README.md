@@ -79,3 +79,12 @@ It has no server of its own. It talks to the **Worker from the Calorie tracker r
 
 ## Not yet verified
 Tested with simulated Google, Gmail and Notion, and in a phone-sized browser. **Not** tested against your real accounts: the Calendar and Gmail replies, creating events and Meet links, the Notion property names, the Meetings database id (a wrong one shows as "could not find database"), matching senders and attendees by email (Notion may treat `contains` as case-sensitive), whether Gmail links open the Gmail app on the Pixel, installing, and the service worker.
+
+## Wake-up alarm (MyDay Alarm app)
+The Wake up card hands a time to the **MyDay Alarm** Android app. There is no other path: the MacroDroid webhook and the "Alarm path" setting are gone.
+- A tap opens the app with only the proposed time (`intent://propose?t=HH:mm`, package `com.mydaycompanion.alarm`). You confirm the next date, time and time zone there. MyDay never sets, replaces or cancels the alarm and cannot see whether it is set, so it says "Opened alarm app ... Check in app", never "Armed".
+- If the app is missing or turned off, MyDay says nothing was set and points to the Clock app.
+- MyDay makes no network call for an alarm. The app works offline.
+- **Upgrading:** the first time this version loads, it forgets the old webhook link, the old path switch and any old "Requested ..." record stored on that phone. Quick times and everything else are kept. To go back to MacroDroid you would have to paste its link again.
+- Code: `alarm-link.js`. Tests: `node --test tests/`.
+
