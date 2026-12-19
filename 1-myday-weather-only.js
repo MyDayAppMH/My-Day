@@ -1,6 +1,6 @@
 
 'use strict';
-const BUILD = '2026-12-17.alarm.5';
+const BUILD = '2026-12-19.calendar-refresh.1';
 const STORE_KEY = 'myday.v1';
 const MEETINGS_DB_URL = 'https://www.notion.so/6311b06337a4468bb661111f32c063b2';
 const TASKS_DB_URL = 'https://www.notion.so/2e2e528fadf88195bcedf39c537ae294';
@@ -209,7 +209,7 @@ function dedupeEvents(events){
 }
 function garminPool(extra){
  const all=[],seen=new Set();
- for(const c of [...(extra?[{events:extra}]:[]),...Object.values(S.sports.weeks||{}),...Object.values(S.cache||{}),...Object.values(S.sharedCalendar||{}),{events:Object.values(S.garmin.made||{})}])
+ for(const c of [...(extra?[{events:extra}]:[]),...Object.values(S.sports.weeks||{}),...agendaDates().map(mergeSharedCalendar).filter(Boolean),{events:Object.values(S.garmin.made||{})}])
   for(const e of c.events||[]){const k=evKey(e);if(!seen.has(k)){seen.add(k);all.push(e)}}
  return dedupeEvents(all);
 }
@@ -500,38 +500,38 @@ async function api(path, opts = {}) {
   const res = await fetch(base + path, { ...opts, headers });
   let body = null;
   try { body = await res.json(); } catch { /* non-JSON */ }
-  if (!res.ok) throw new Error((body && body.error) || `Server returned ${res.status}`);
+  if (!res.ok) throw Object.assign(new Error((body && body.error) || `Server returned ${res.status}`), { httpStatus: res.status });
   return body;
 }
 const connected = () => !!(S.settings.appKey && baseUrl()) && !S.demo;
 const post = (path, b) => api(path, { method: 'POST', body: JSON.stringify(b) });
 
-// Load everything for one day. Each part can fail on its own; whatever worked is kept and the rest keeps its saved copy.
+// Calendar updates the Agenda as soon as its own request finishes. Tasks and Health cannot hold it up.
+let dayLoadSerial=0;
 async function loadDay(date) {
   if (!connected()) return;
+  const serial=++dayLoadSerial;
   loading = true; if (view === 'today' || view === 'review') renderAfterRefresh();
-  const sharedLoad = loadSharedSources(date);
-  const from = parseYmd(date).toISOString(), to = parseYmd(addDays(date, 1)).toISOString();
-  const [cal, tasks, health] = await Promise.allSettled([
-    api(`/api/calendar?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`),
-    api(`/api/tasks?date=${date}`),
-    api(`/api/days?from=${addDays(date, -1)}&to=${date}`),
+  const current=()=>serial===dayLoadSerial;
+  const update=()=>{ if(current()){save();renderAfterRefresh();} };
+  const settle=async (path,apply)=>{
+    let result;
+    try { result={value:await api(path,{signal:AbortSignal.timeout(12000)})}; }
+    catch(error){result={error};}
+    if(current()){apply(result,Date.now());update();}
+  };
+  await Promise.allSettled([
+    refreshAgenda(date), loadSharedSources(date).then(update),
+    settle(`/api/tasks?date=${date}`, ({value,error},at)=>{
+      if(value){const prev=S.tasks||{doneOn:{}};S.tasks={at,open:value.open,doneOn:{...prev.doneOn,[date]:value.doneOn}};}
+      S.status.tasks={at,ok:!!value,message:error?.message||''};
+    }),
+    settle(`/api/days?from=${addDays(date,-1)}&to=${date}`, ({value,error},at)=>{
+      if(value)mergeHealth(value);
+      S.status.health={at,ok:!!value&&!value.errors?.length,message:error?.message||(value?.errors||[]).map(e=>`${e.type}: ${e.message}`).join('\n')};
+    }),
   ]);
-  const at = Date.now();
-  if (cal.status === 'fulfilled') {
-    S.cache[date] = { at, events: cal.value.events, calendars: cal.value.calendars, calendarList: cal.value.calendarList, errors: cal.value.errors };
-    S.status.cal = { at, ok: true, message: cal.value.errors.length ? cal.value.errors.map(e => `${e.calendar}: ${e.message}`).join('\n') : '' };
-  } else S.status.cal = { at, ok: false, message: cal.reason.message };
-  if (tasks.status === 'fulfilled') {
-    const prev = S.tasks || { doneOn: {} };
-    S.tasks = { at, open: tasks.value.open, doneOn: { ...prev.doneOn, [date]: tasks.value.doneOn } };
-    S.status.tasks = { at, ok: true, message: '' };
-  } else S.status.tasks = { at, ok: false, message: tasks.reason.message };
-  if (health.status === 'fulfilled') { mergeHealth(health.value); S.status.health = { at, ok: !health.value.errors?.length, message: (health.value.errors || []).map(e => `${e.type}: ${e.message}`).join('\n') }; }
-  else S.status.health = { at, ok: false, message: health.reason.message };
-  for (const d of Object.keys(S.cache).sort().slice(0, -21)) delete S.cache[d]; // keep the 21 most recent days
-  await sharedLoad;
-  loading = false; save(); renderAfterRefresh(); garminSync(false);
+  if(current()){loading=false;update();garminSync(false);}
 }
 function mergeHealth(out) { for (const [d, v] of Object.entries(out.days || {})) S.health[d] = Object.assign(S.health[d] || {}, v); S.healthAt = Date.now(); }
 /* Daily intake totals from the Calorie Tracker, via the separate scoped intake service
@@ -721,7 +721,7 @@ function isoWeek(s) { const d = parseYmd(s); d.setDate(d.getDate() + 3 - ((d.get
 function mmGrid(ym) { const first = ym + '-01', start = weekStart(first), last = ymd(new Date(+ym.slice(0, 4), +ym.slice(5, 7), 0)), end = addDays(weekStart(last), 6); const days = []; for (let d = start; d <= end; d = addDays(d, 1)) days.push(d); return days; }
 function mmDots(ym) {
   const dots = {}, add = e => { if (!e.allDay && !calHidden(e.calendar)) dots[ymd(new Date(e.start))] = 1; };
-  for (const c of [...Object.values(S.cache),...Object.values(S.sharedCalendar||{})]) (c.events || []).forEach(add);
+  for (const d of agendaDates()) (mergeSharedCalendar(d)?.events || []).forEach(add);
   const m = mmCache[ym]; if (m) m.events.forEach(add);
   return dots;
 }
@@ -744,9 +744,10 @@ function miniMonthHtml(date) {
 const CAL_PALETTE = ['#60a5fa', '#fb923c', '#4ade80', '#c084fc', '#f472b6', '#facc15', '#2dd4bf', '#f87171'];
 const calHidden = name => !!(name && (S.settings.hiddenCals || []).includes(name));
 const calNames = () => { const s = [], add = n => { if (n && !s.includes(n)) s.push(n); }; (S.settings.hiddenCals || []).forEach(add); for (const c of [...Object.values(S.cache),...Object.values(S.sharedCalendar||{})]) (c.calendars || []).forEach(add); return s; };
-const evWritableCals = () => { for (const c of Object.values(S.cache)) { if (Array.isArray(c.calendarList) && c.calendarList.length) { const w = c.calendarList.filter(x => x && x.id && !x.readOnly && (x.accessRole === 'owner' || x.accessRole === 'writer')); if (w.length) return w; } } return []; };
+const evWritableCals = () => { for (const c of Object.values(S.cache)) { if (Array.isArray(c.calendarList) && c.calendarList.length) { const w = c.calendarList.filter(x => x && x.id && x.id !== SHARED_CALENDAR_ID && !x.readOnly && (x.accessRole === 'owner' || x.accessRole === 'writer')); if (w.length) return w; } } return []; };
 function calColor(name) {
   const m = S.settings.calColors || (S.settings.calColors = {});
+  if (name===SHARED_CALENDAR_ID||agendaDates().some(d=>sharedMeta(S.cache[d])?.summary===name||sharedMeta(S.sharedCalendar?.[d])?.summary===name)) return CAL_PALETTE[0];
   if (!(name in m)) { m[name] = Object.keys(m).length % CAL_PALETTE.length; setTimeout(save, 0); }
   return CAL_PALETTE[m[name]];
 }
@@ -850,21 +851,20 @@ function timelineHtml(date, timed, tasks, cal) {
 function dayHtml() {
   const d = viewDate, isToday = d === today(), c = mergeSharedCalendar(d), ev = c ? c.events.filter(e => !calHidden(e.calendar)) : [], now = Date.now();
   const timed = ev.filter(e => !e.allDay), allDay = ev.filter(e => e.allDay), upcoming = isToday ? timed.find(e => Date.parse(e.end) > now) : null;
-  const sub = isToday ? (upcoming ? (Date.parse(upcoming.start) <= now ? `Now: ${upcoming.title}` : `Next: ${upcoming.title} in ${untilStr(Date.parse(upcoming.start) - now)}`) : (timed.length ? 'Nothing more today' : 'No meetings today'))
+  const sub = !c || (agendaStatus(d)?.ok === false && !timed.length) ? (agendaBusy.has(d) ? 'Checking calendar…' : 'Calendar not confirmed') : isToday ? (upcoming ? (Date.parse(upcoming.start) <= now ? `Now: ${upcoming.title}` : `Next: ${upcoming.title} in ${untilStr(Date.parse(upcoming.start) - now)}`) : (timed.length ? 'Nothing more today' : 'No meetings today'))
     : (timed.length ? `${timed.length} meeting${timed.length > 1 ? 's' : ''}` : 'No meetings');
   const b = bucketTasks(combinedTasks()?.open || [], d), sh = c ? dayShape(ev, d) : null;
   const y = addDays(today(), -1), needReview = isToday && !(S.reviews[y] && (S.reviews[y].mood || S.reviews[y].did)) && new Date().getHours() < 14;
-  const stale = S.status.cal && !S.status.cal.ok && c ? `<div class="errbox">Could not refresh the calendar: ${esc(S.status.cal.message)}<br>Showing the copy from ${new Date(c.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}.</div>` : '';
-  const calMsg = !c ? `<p class="empty">${connected() ? (loading ? 'Loading your calendar…' : S.status.cal && !S.status.cal.ok ? esc(S.status.cal.message) : 'Nothing loaded yet.') : 'Connect Google in Settings to see your meetings.'}</p>` : '';
+  const calMsg = !c ? `<p class="empty">${connected() ? (agendaBusy.has(d) ? 'Loading your calendar…' : 'Calendar not loaded.') : 'Connect Google in Settings to see your meetings.'}</p>` : '';
   return `<div class="hd"><div><h1>${parseYmd(d).toLocaleDateString([], { weekday: 'long', month: 'short', day: 'numeric' })}</h1><div class="mu">${esc(sub)}</div></div>${pill(isToday ? '' : '<button class="pill" data-act="today">Today</button>')}</div>
     ${weekHtml(d)}${miniMonthHtml(d)}${weatherHtml()}
     <div class="stack">
     ${isToday ? dayCheckinHtml(d, needReview) : d <= today() ? trackCard(d) + gPastHtml(d) : ''}${isToday ? portfolioLine() : ''}${isToday ? wakeCardHtml() : ''}
     ${nextUpHtml(d, timed)}
-    ${trayHtml(d, b)}${sharedCalendarWarning()}
+    ${trayHtml(d, b)}
     <h2 style="font-size:16px;margin:12px 2px 8px">Agenda</h2>
     ${allDay.length ? `<div class="allday">${allDay.map(e => `<span>${esc(e.title)}</span>`).join('')}</div>` : ''}
-      ${calMsg}${calLegendHtml(c)}${timelineHtml(d, timed, b.timed, c)}${stale}
+      ${calLegendHtml(c)}${agendaStatusHtml(d, c)}${calMsg}${timelineHtml(d, timed, b.timed, c)}
     ${c && c.errors && c.errors.length ? `<div class="errbox">Some calendars could not be read: ${esc(c.errors.map(e => e.calendar).join(', '))}</div>` : ''}
     </div>`;
 }
@@ -1642,7 +1642,7 @@ function openSheet(html) {
 }
 function closeSheet() { if (mic.on && mic.key === 'qa') micStop(); $('overlay').innerHTML = ''; }
 function findEvent(key) {
-  for (const c of [...Object.values(S.sharedCalendar||{}),...Object.values(S.cache)]) { const e = c.events.find(x => evKey(x) === key); if (e) return e; }
+  for (const d of [viewDate,...agendaDates().filter(d=>d!==viewDate)]) { const e = mergeSharedCalendar(d)?.events.find(x => evKey(x) === key); if (e) return e; }
   return null;
 }
 const RESP = { accepted: '✓', declined: '✗', tentative: '?', needsAction: '·' };
@@ -2451,7 +2451,7 @@ const isSharedTask = t => t && t.source === 'shared-google';
 const sharedTaskReady = () => !!(S.sharedConnection?.connected && S.sharedConnection?.list);
 const sharedTaskEditable = () => sharedTaskReady() && !!S.status.sharedTasks?.ok;
 const sharedCalendarName = () => {
-  for (const c of Object.values(S.sharedCalendar || {})) if (c.calendars?.[0]) return c.calendars[0];
+  for (const d of [viewDate,...agendaDates()]) {const name=sharedMeta(S.cache[d])?.summary||sharedMeta(S.sharedCalendar?.[d])?.summary;if(name)return name;}
   return 'anaymatti@gmail.com';
 };
 const sharedTaskColor = () => calColor(sharedCalendarName());
@@ -2471,61 +2471,128 @@ function taskSourceState() {
   else if (!S.sharedConnection.list) warning='<div class="mu" style="margin-top:8px">Choose the shared task list in Settings. <button class="btn" style="font-size:12px;min-height:36px;padding:6px 9px" data-act="shared-settings">Choose list</button></div>';
   return `<div class="mu" style="font-size:11px;margin:7px 0;display:flex;gap:12px;flex-wrap:wrap"><span>${esc(p)}</span><span>${esc(s)}</span></div>${warning}`;
 }
-function mergeSharedCalendar(date) {
-  const personal=S.cache[date];
-  const shared=S.sharedCalendar?.[date];
-  if (!personal && !shared) return null;
-  const p=personal||{events:[],calendars:[],calendarList:[],errors:[]};
-  const sh=shared||{events:[],calendars:[],calendarList:[],errors:[]};
-  const sharedIds=new Set((sh.events||[]).map(e=>`${e.uid}|${e.start}`));
-  // Prefer the separately read shared event if also present through the personal account.
-  return { ...p, events:dedupeEvents([...(p.events||[]).filter(e=>!sharedIds.has(`${e.uid}|${e.start}`)),...(sh.events||[])].sort((a,b)=>Date.parse(a.start)-Date.parse(b.start))), calendars:[...new Set([...(p.calendars||[]),...(sh.calendars||[])])],calendarList:[...(p.calendarList||[]),...(sh.calendarList||[])],errors:[...(p.errors||[]),...(sh.errors||[])] };
+// Google Calendar list metadata is the only authority for the shared calendar ID.
+const SHARED_CALENDAR_ID='anaymatti@gmail.com';
+const sharedMeta=c=>c?.calendarList?.find(x=>x.id===SHARED_CALENDAR_ID);
+const completeRegular=c=>!!sharedMeta(c)&&!c.errors?.length;
+const agendaDates=()=>[...new Set([...Object.keys(S.cache),...Object.keys(S.sharedCalendar||{})])];
+const agendaBusy=new Map();
+const agendaStatus=d=>S.status.agenda?.[d];
+const calendarRange=d=>{const from=parseYmd(d).toISOString(),to=parseYmd(addDays(d,1)).toISOString();return `?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;};
+const calendarModel=c=>Array.isArray(c?.events)&&Array.isArray(c.calendars)&&Array.isArray(c.calendarList)&&Array.isArray(c.errors);
+function calendarError(e){
+  const code=e.httpStatus||0,msg=e.message||'';
+  if(code===401 && /^Wrong or missing app key\.$/.test(msg)) return {kind:'key',text:'The sync service rejected the app key.'};
+  if([401,403,409,503].includes(code)&&/Google rejected the Calendar|Calendar permission is missing|Shared Google access needs reconnecting|not connected|permission was refused/i.test(msg)) return {kind:'google',text:'The sync service reported a Google Calendar access problem.'};
+  if(code===403&&/API.*not switched on|API needs enabling/i.test(msg)) return {kind:'configuration',text:'The sync service reported a Google Calendar setup problem.'};
+  if(!code&&['TypeError','TimeoutError','AbortError'].includes(e.name)) return {kind:'network',text:'Could not reach the sync service.'};
+  if([429,502,503,504].includes(code)) return {kind:'service',text:'The calendar sync service did not finish the request.'};
+  return {kind:'other',text:'The calendar could not refresh.'};
 }
-function sharedCalendarWarning() {
-  if (!S.sharedConnection?.connected && !S.sharedCalendar?.[viewDate]) return '';
-  const st=S.status.sharedCalendar;
-  return st && !st.ok ? `<div class="errbox">Shared calendar could not refresh: ${esc(st.message)}${S.sharedCalendar?.[viewDate] ? `<br>Showing its saved copy from ${esc(sharedTime(S.sharedCalendar[viewDate].at))}.` : '<br>Shared events are not loaded.'}</div>` : '';
+async function calendarRead(route,date){
+  for(let attempt=0;;attempt++){
+    try{
+      const out=await api(route+calendarRange(date),{cache:'no-store',signal:AbortSignal.timeout(5500)});
+      if(!calendarModel(out))throw Error('Invalid Calendar response');
+      return out;
+    }catch(e){
+      if(attempt || navigator.onLine===false || !['network','service'].includes(calendarError(e).kind) || e.httpStatus===429)throw e;
+      await new Promise(r=>setTimeout(r,350));
+    }
+  }
+}
+function markShared(c){
+  const m=sharedMeta(c);
+  if(!m)return c;
+  // The existing Worker identifies rows by calendar label, so only mark a label when it is unique.
+  const unique=c.calendarList.filter(x=>x.summary===m.summary).length===1;
+  return {...c,events:c.events.map(e=>e.calendarId===m.id||(unique&&e.calendar===m.summary)?{...e,calendarId:m.id,source:'shared-google',readOnly:true}:e),calendarList:c.calendarList.map(x=>x.id===m.id?{...x,readOnly:true}:x)};
+}
+function mergeSharedCalendar(date) {
+  const regular=S.cache[date], saved=S.sharedCalendar?.[date];
+  if(!regular&&!saved)return null;
+  const p=regular?markShared(regular):{events:[],calendars:[],calendarList:[],errors:[]};
+  if (completeRegular(p)||!saved) return {...p,events:dedupeEvents(p.events)};
+  const byKey=new Set(saved.events.map(evKey));
+  // Use one shared snapshot. Never merge the fallback with identifiable regular shared rows.
+  const sharedNames=new Set([sharedMeta(p)?.summary,sharedMeta(saved)?.summary,SHARED_CALENDAR_ID].filter(Boolean));
+  const independent=p.events.filter(e=>e.calendarId!==SHARED_CALENDAR_ID&&!sharedNames.has(e.calendar)&&!byKey.has(evKey(e)));
+  return {...p,at:p.at||saved.at,events:dedupeEvents([...independent,...saved.events].sort((a,b)=>Date.parse(a.start)-Date.parse(b.start))),calendars:[...new Set([...p.calendars,...saved.calendars])],calendarList:[...p.calendarList.filter(x=>x.id!==SHARED_CALENDAR_ID),...saved.calendarList],errors:p.errors};
+}
+function agendaStatusHtml(d,c){
+  if(!connected())return '';
+  const st=agendaStatus(d), busy=agendaBusy.has(d);
+  const p=S.cache[d], sh=completeRegular(p)?null:S.sharedCalendar?.[d];
+  const time=sh&&p&&sh.at!==p.at ? `Personal ${sharedTime(p.at)} · Shared ${sharedTime(sh.at)}` : sharedTime(c?.at);
+  if(!st && !c && !busy)return '';
+  if(st?.ok===false){
+    const subtitle=st.partial ? (st.kept ? `Showing saved personal events · ${sharedTime(p?.at)}.${st.fallback ? ` Shared calendar updated ${sharedTime(sh?.at)}.` : ''}` : sh&&!st.fallback ? `Shared events may be out of date · saved ${sharedTime(sh.at)}.` : 'Some calendar data is missing.') : (c?`Showing saved events · ${time}.`:'No saved events for this day.');
+    return `<div class="errbox" id="agendaSync" role="status" style="margin:2px 0 8px"><b>${esc(st.text)}</b><div>${esc(subtitle)}</div><div class="row" style="flex-wrap:wrap;gap:6px 10px;margin-top:7px"><button class="btn" style="min-height:44px;font-size:12px;padding:5px 10px" data-act="agenda-refresh" ${busy?'disabled':''}>${busy?'Refreshing…':'Refresh'}</button><a class="btn" style="min-height:44px;font-size:12px;padding:5px 10px;display:inline-flex;align-items:center" href="https://calendar.google.com/" target="_blank" rel="noopener">Open Google Calendar</a></div></div>`;
+  }
+  return `<div id="agendaSync" class="mu" role="status" style="font-size:12px;margin:0 2px 7px">${busy?'Checking calendar…':`Calendar updated · ${esc(time)}`}</div>`;
+}
+function refreshAgenda(date){
+  if(!connected())return;
+  if(agendaBusy.has(date))return agendaBusy.get(date);
+  const trim=store=>{for(const d of Object.keys(store).sort().slice(0,-21))delete store[d];};
+  const run=async()=>{
+    let regular,mainError,fallbackError;
+    const at=()=>Date.now(), commit=()=>{save();if(view==='today'&&viewDate===date||view==='review'&&reviewDate===date)renderAfterRefresh();};
+    let partial=false, kept=false;
+    try {
+      regular=await calendarRead('/api/calendar',date);
+      partial=!!regular.errors.length;
+      if(!partial||!S.cache[date]){
+        S.cache[date]={...markShared(regular),at:at()};trim(S.cache);
+      }else kept=true;
+    }catch(e){mainError=calendarError(e);}
+    let fallback=false;
+    if(regular&&completeRegular(regular)){
+      if(S.sharedCalendar)delete S.sharedCalendar[date];
+    }else if(regular && !mainError && !completeRegular(S.cache[date])){
+      // Only try the legacy route when the normal request reached the Worker. A network outage or bad key would hit both.
+      try{
+        const r=await calendarRead('/api/shared-calendar',date);
+        if(!completeRegular(r))throw Error('Unexpected shared Calendar response');
+        S.sharedCalendar=S.sharedCalendar||{};
+        S.sharedCalendar[date]={...markShared(r),at:at()};trim(S.sharedCalendar);fallback=true;
+      }catch(e){fallbackError=calendarError(e);}
+    }
+    const failure=mainError||fallbackError||(partial?{kind:'partial',text:'Calendar refresh was incomplete.'}:null);
+    const ok=!failure && !!regular && (completeRegular(regular)||fallback);
+    S.status.agenda=S.status.agenda||{};
+    S.status.agenda[date]=ok?{ok:true,at:at()}:{ok:false,at:at(),partial:!!regular,kept,fallback,text:failure?.text||'Shared calendar could not refresh.'};trim(S.status.agenda);
+    if(date===viewDate)S.status.cal={ok,at:at(),message:ok?'':S.status.agenda[date].text};
+    agendaBusy.delete(date);commit();
+  };
+  const work=run();agendaBusy.set(date,work);
+  if(view==='today'&&viewDate===date)renderAfterRefresh();
+  return work;
 }
 let sharedLoadSerial=0;
 async function loadSharedSources(date) {
-  if (!connected() || S.demo) return;
+  if(!connected()||S.demo)return;
   const serial=++sharedLoadSerial;
-  let connection;
-  try {
-    connection=await api('/api/shared-tasks/status');
-    if (serial!==sharedLoadSerial) return;
+  const call=path=>api(path,{signal:AbortSignal.timeout(8000)});
+  try{
+    const c=await call('/api/shared-tasks/status');
+    if(serial!==sharedLoadSerial)return;
     const old=S.sharedConnection;
-    S.sharedConnection={...connection,available:true};
-    if (old?.list?.id && old.list.id!==connection.list?.id) S.sharedTasks=null;
-  } catch (e) {
-    if (serial!==sharedLoadSerial) return;
-    S.sharedConnection={...(S.sharedConnection||{}),available:false};
-    S.status.sharedTasks={ok:false,at:Date.now(),message:'Shared connection service is unavailable. '+e.message};
-    S.status.sharedCalendar={ok:false,at:Date.now(),message:'Shared connection service is unavailable.'};
-    save();return;
-  }
-  if (!connection.connected) {
-    S.status.sharedTasks={ok:false,at:Date.now(),message:'Connect the shared anaymatti@gmail.com account in Settings.'};
-    S.status.sharedCalendar={ok:false,at:Date.now(),message:'Shared Google account is not connected.'};
-    save();return;
-  }
-  const from=parseYmd(date).toISOString(),to=parseYmd(addDays(date,1)).toISOString();
-  const [tasks,calendar]=await Promise.allSettled([connection.list ? api(`/api/shared-tasks?date=${date}`) : Promise.reject(new Error('Choose an existing shared task list in Settings.')),api(`/api/shared-calendar?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`)]);
-  if (serial!==sharedLoadSerial) return;
-  const at=Date.now();
-  if (tasks.status==='fulfilled') {
-    const previous=S.sharedTasks||{doneOn:{}};
-    S.sharedTasks={at,open:tasks.value.open,doneOn:{...previous.doneOn,[date]:tasks.value.doneOn},extras:(tasks.value.extras||[]).map(x=>({list:x.list,open:x.open||[],error:x.error||''}))};
+    S.sharedConnection={...c,available:true};
+    if(old?.list?.id&&old.list.id!==c.list?.id)S.sharedTasks=null;
+    if(!c.connected)throw Error('Connect the shared Google Tasks account in Settings.');
+    if(!c.list)throw Error('Choose an existing shared task list in Settings.');
+    const tasks=await call(`/api/shared-tasks?date=${date}`);
+    if(serial!==sharedLoadSerial)return;
+    const at=Date.now(),previous=S.sharedTasks||{doneOn:{}};
+    S.sharedTasks={at,open:tasks.open,doneOn:{...previous.doneOn,[date]:tasks.doneOn},extras:(tasks.extras||[]).map(x=>({list:x.list,open:x.open||[],error:x.error||''}))};
     S.status.sharedTasks={ok:true,at,message:''};
-  } else S.status.sharedTasks={ok:false,at,message:tasks.reason.message};
-  if (calendar.status==='fulfilled') {
-    S.sharedCalendar=S.sharedCalendar||{};
-    S.sharedCalendar[date]={...calendar.value,at};
-    for(const d of Object.keys(S.sharedCalendar).sort().slice(0,-21))delete S.sharedCalendar[d];
-    S.status.sharedCalendar={ok:true,at,message:''};
-    // Once the actual calendar name is known, it is the same colour map as the legend.
-    if (calendar.value.calendars?.[0]) calColor(calendar.value.calendars[0]);
-  } else S.status.sharedCalendar={ok:false,at,message:calendar.reason.message};
+  }catch(e){
+    if(serial!==sharedLoadSerial)return;
+    const kind=calendarError(e).kind;
+    if(['network','key','service'].includes(kind))S.sharedConnection={...S.sharedConnection,available:false};
+    S.status.sharedTasks={ok:false,at:Date.now(),message:['network','service'].includes(kind)?'Shared tasks could not sync.':e.message};
+  }
   save();
 }
 function sharedSettingsHtml() {
@@ -2602,6 +2669,7 @@ function openSharedTask(task) {
 document.addEventListener('click',e=>{const b=e.target.closest('[data-act]');if(!b)return;const a=b.dataset.act;
   if(a==='shared-settings'){go('settings');const el=$('sec-shared');if(el){el.open=true;el.scrollIntoView({block:'start'});}}
   if(a==='shared-refresh')loadDay(viewDate);
+  if(a==='agenda-refresh')refreshAgenda(viewDate);
   if(a==='shared-check')sharedConnectionCheck();
   if(a==='shared-connect')connectSharedGoogle();
   if(a==='shared-lists')chooseSharedList();
@@ -2634,6 +2702,7 @@ const quickReturn = alarmReturn && !!S.cache[viewDate] && Date.now() - S.cache[v
 if (!quickReturn) refreshMadridWeather();
 SharedBackup.auto('myday', () => (Object.keys(S.reviews).length || Object.keys(S.sports.plans).length ? backupObject(!!S.settings.backupHoldings) : null));
 if (!quickReturn) loadIntake(30);
+if (quickReturn) recoverAgenda();
 if (connected() && !quickReturn) {
   loadDay(viewDate); loadInbox(); loadPrices();
   if (!Object.keys(S.health).length) syncHealth(30); else if (Date.now() - S.healthAt > 30 * 60 * 1000) syncHealth(7);
@@ -2646,8 +2715,15 @@ document.addEventListener('visibilitychange', () => {
   if (!connected() || $('overlay').innerHTML) return;
   const d = view === 'review' ? reviewDate : viewDate, c = S.cache[d];
   if ((view === 'today' || view === 'review') && (!c || Date.now() - c.at > 5 * 60 * 1000)) loadDay(d);
+  else recoverAgenda();
   if (view === 'inbox' && (!S.inbox || Date.now() - S.inbox.at > 5 * 60 * 1000)) loadInbox();
 });
+function recoverAgenda(){
+  if(!connected()||document.hidden||$('overlay').innerHTML||view!=='today')return;
+  const d=viewDate,c=S.cache[d],status=agendaStatus(d);
+  if(navigator.onLine!==false&&(!c||status?.ok===false||Date.now()-c.at>5*60000))refreshAgenda(d);
+}
+window.addEventListener('online', recoverAgenda);
 setInterval(() => { if (view === 'portfolio' && !document.hidden && !$('overlay').innerHTML) loadPrices(); }, 5 * 60 * 1000); // keeps prices fresh while the page is open
 setInterval(() => {
   if (!document.hidden) refreshMadridWeather();
